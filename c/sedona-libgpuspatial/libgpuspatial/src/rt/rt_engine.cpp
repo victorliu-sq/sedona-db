@@ -18,6 +18,7 @@
 #include "gpuspatial/utils/cuda_utils.hpp"
 #include "gpuspatial/utils/exception.hpp"
 #include "gpuspatial/utils/logger.hpp"
+#include "gpuspatial/utils/markers.hpp"
 
 #include "rt/shaders/shader_config.hpp"
 
@@ -133,6 +134,8 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
                                                   rmm::device_buffer& out_buf,
                                                   bool prefer_fast_build,
                                                   bool compact) const {
+  // ReRT-Mux: the kernels started inside this range are the BVH build (see rert:optix_launch)
+  Instrument::Range rert_range("rert:optix_build");
   OptixTraversableHandle traversable;
   OptixBuildInput build_input = {};
   CUdeviceptr d_aabb = THRUST_TO_CUPTR(aabbs.data());
@@ -208,6 +211,9 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
 
 void RTEngine::Render(cudaStream_t cuda_stream, const std::string& id, dim3 dim,
                       const ArrayView<char>& params) const {
+  // ReRT-Mux: the profiler does not name OptiX calls; the kernels started inside this range are the launch
+  // (NVTX range, a no-op without GPUSPATIAL_PROFILING)
+  Instrument::Range rert_range("rert:optix_launch");
   OPTIX_CHECK(optixLaunch(resources_.at(id).pipeline, cuda_stream,
                           reinterpret_cast<CUdeviceptr>(params.data()), params.size(),
                           &resources_.at(id).sbt, dim.x, dim.y, dim.z));
