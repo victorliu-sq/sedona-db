@@ -17,7 +17,9 @@
 #pragma once
 
 #include <cstdint>
-#ifndef GPUSPATIAL_PROFILING
+// ReRT-Mux: GPUSPATIAL_MARKERS turns the NVTX ranges on alone, without the step timers, their stream
+// synchronizations and the INFO log that GPUSPATIAL_PROFILING brings.
+#if !defined(GPUSPATIAL_PROFILING) && !defined(GPUSPATIAL_MARKERS)
 #define DISABLE_NVTX_MARKERS
 #endif
 

@@ -101,7 +101,7 @@ void RTSpatialRefiner::Clear() {
 }
 
 void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
-  // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_PROFILING)
+  // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:wkb_to_gpu");
   auto stream = rmm::cuda_stream_default;
 #ifdef GPUSPATIAL_PROFILING
@@ -115,7 +115,7 @@ void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
 }
 
 void RTSpatialRefiner::FinishBuilding() {
-  // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_PROFILING)
+  // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:wkb_to_gpu");
   auto stream = rmm::cuda_stream_default;
 #ifdef GPUSPATIAL_PROFILING
@@ -148,7 +148,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   }
 
   // ReRT-Mux: stage markers for the end-to-end time breakdown, one after the other: the probe side's WKB to the
-  // device, the refinement, the results back (NVTX ranges, no-ops without GPUSPATIAL_PROFILING)
+  // device, the refinement, the results back (NVTX ranges, no-ops without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   std::optional<Instrument::Range> rert_range;
   rert_range.emplace("rert:wkb_to_gpu");
 #ifdef GPUSPATIAL_PROFILING
@@ -319,7 +319,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
                                 size_t offset, size_t count) {
     // 1. Critical: Set context for this thread
     CUDA_CHECK(cudaSetDevice(device_id));
-    // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_PROFILING)
+    // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
     Instrument::Range rert_range("rert:wkb_to_gpu");
 
     // 2. Wait for GPU to finish previous work on this slot
@@ -386,7 +386,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
     // Relate/Refine
     // Note: Evaluate filters d_batch_build_indices in-place
     {
-      // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_PROFILING)
+      // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
       Instrument::Range rert_range("rert:refine");
       relate_engine.Evaluate(curr_slot->stream, probe_geoms, predicate,
                              curr_slot->d_batch_build_indices,

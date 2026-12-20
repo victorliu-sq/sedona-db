@@ -18,6 +18,7 @@ cmake_minimum_required(VERSION 4.0)
 
 option(GPUSPATIAL_BUILD_TESTS "Build tests" OFF)
 option(GPUSPATIAL_PROFILING "Enable profiling" OFF)
+option(GPUSPATIAL_MARKERS "Enable the NVTX ranges alone (ReRT-Mux)" OFF)
 
 # This must be set before project() to be picked up by vcpkg
 if(GPUSPATIAL_BUILD_TESTS)
@@ -170,6 +171,9 @@ target_compile_options(gpuspatial
                                -DGPUSPATIAL_LOG_ACTIVE_LEVEL=RAPIDS_LOGGER_LOG_LEVEL_${LIBGPUSPATIAL_LOGGING_LEVEL}
 )
 
+if(GPUSPATIAL_MARKERS)
+  target_compile_definitions(gpuspatial PUBLIC GPUSPATIAL_MARKERS)
+endif()
 if(GPUSPATIAL_PROFILING)
   target_compile_definitions(gpuspatial PUBLIC GPUSPATIAL_PROFILING)
 endif()

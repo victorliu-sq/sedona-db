@@ -212,7 +212,7 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
 void RTEngine::Render(cudaStream_t cuda_stream, const std::string& id, dim3 dim,
                       const ArrayView<char>& params) const {
   // ReRT-Mux: the profiler does not name OptiX calls; the kernels started inside this range are the launch
-  // (NVTX range, a no-op without GPUSPATIAL_PROFILING)
+  // (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:optix_launch");
   OPTIX_CHECK(optixLaunch(resources_.at(id).pipeline, cuda_stream,
                           reinterpret_cast<CUdeviceptr>(params.data()), params.size(),

@@ -103,6 +103,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CMAKE_CUDA_ARCHITECTURES");
     println!("cargo:rerun-if-env-changed=LIBGPUSPATIAL_LOGGING_LEVEL");
     println!("cargo:rerun-if-env-changed=GPUSPATIAL_PROFILING");
+    println!("cargo:rerun-if-env-changed=GPUSPATIAL_MARKERS");
     println!("cargo::rustc-check-cfg=cfg(gpu_available)");
 
     // Check if gpu feature is enabled
@@ -182,6 +183,14 @@ fn main() {
             .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5") // Allow older CMake versions
             .define("LIBGPUSPATIAL_LOGGING_LEVEL", logging_level)
             .define("GPUSPATIAL_PROFILING", profiling_flag)
+            // ReRT-Mux: the NVTX ranges alone
+            .define(
+                "GPUSPATIAL_MARKERS",
+                match env::var("GPUSPATIAL_MARKERS").as_deref() {
+                    Ok("ON") | Ok("on") | Ok("1") => "ON",
+                    _ => "OFF",
+                },
+            )
             .define("SPDLOG_FMT_EXTERNAL", "OFF") // Prevent spdlog from using external fmt library
             .build();
         let include_path = dst.join("include");
