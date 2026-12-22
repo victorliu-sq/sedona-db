@@ -382,6 +382,11 @@ struct GpuSpatialRefinerExporter {
   }
 };
 
+// ReRT-Mux
+void GpuSpatialRertSetReuseRefineBvh(bool enable) {
+  gpuspatial::RertSetReuseRefineBvh(enable);
+}
+
 int GpuSpatialRefinerCreate(SedonaSpatialRefiner* refiner,
                             const GpuSpatialRefinerConfig* config) {
   try {

@@ -17,6 +17,7 @@
 #pragma once
 #include "gpuspatial/loader/device_geometries.hpp"
 #include "gpuspatial/relate/predicate.hpp"
+#include "gpuspatial/relate/rert_refine_bvh.hpp"
 #include "gpuspatial/rt/rt_engine.hpp"
 
 #include "rmm/cuda_stream_view.hpp"
@@ -45,6 +46,9 @@ class RelateEngine {
                const RTEngine* rt_engine);
 
   void set_config(const Config& config) { config_ = config; }
+
+  // ReRT-Mux: where this engine may keep the refinement BVH of geoms1 (rert_refine_bvh.hpp); nullptr: off
+  void set_rert_refine_bvh(RertRefineBvh<INDEX_T>* shared) { rert_refine_bvh_ = shared; }
 
   void Evaluate(const rmm::cuda_stream_view& stream,
                 const DeviceGeometries<POINT_T, INDEX_T>& geoms2, Predicate predicate,
@@ -223,8 +227,14 @@ class RelateEngine {
       rmm::device_uvector<INDEX_T>& part_begins);
 
  private:
+  // ReRT-Mux: defined in src/relate/rert_refine_bvh.cuh
+  RertRefineBvh<INDEX_T>* RertSharedRefineBVH(
+      const rmm::cuda_stream_view& stream,
+      const MultiPolygonArrayView<POINT_T, INDEX_T>& multi_polys);
+
   Config config_;
   const DeviceGeometries<POINT_T, INDEX_T>* geoms1_ = nullptr;
   const RTEngine* rt_engine_ = nullptr;
+  RertRefineBvh<INDEX_T>* rert_refine_bvh_ = nullptr;  // ReRT-Mux
 };
 }  // namespace gpuspatial

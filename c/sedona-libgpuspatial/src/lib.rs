@@ -27,7 +27,7 @@ mod predicate;
 pub use error::GpuSpatialError;
 pub use options::GpuSpatialOptions;
 pub use predicate::GpuSpatialRelationPredicate;
-pub use sys::{GpuSpatialIndex, GpuSpatialRefiner};
+pub use sys::{rert_set_reuse_refine_bvh, GpuSpatialIndex, GpuSpatialRefiner};
 
 #[cfg(gpu_available)]
 mod sys {
@@ -40,6 +40,12 @@ mod sys {
 
     static GLOBAL_GPUSPATIAL_RUNTIME: Mutex<Option<Arc<GpuSpatialRuntimeWrapper>>> =
         Mutex::new(None);
+    /// ReRT-Mux: whether refiners created from now on keep the refinement BVH of their build side
+    /// between calls (gpu.rert_cache_index_reuse_refine_bvh; libgpuspatial relate/rert_refine_bvh.hpp)
+    pub fn rert_set_reuse_refine_bvh(enable: bool) {
+        unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertSetReuseRefineBvh(enable) }
+    }
+
     /// Handles initialization of the GPU runtime.
     pub struct SpatialContext {
         runtime: Arc<GpuSpatialRuntimeWrapper>,
@@ -195,6 +201,9 @@ mod sys {
 mod sys {
     use super::*;
     pub type Result<T> = std::result::Result<T, crate::error::GpuSpatialError>;
+
+    /// ReRT-Mux: nothing to set without the GPU library
+    pub fn rert_set_reuse_refine_bvh(_enable: bool) {}
 
     pub struct GpuSpatialIndex;
     pub struct GpuSpatialRefiner;

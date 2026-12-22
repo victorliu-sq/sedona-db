@@ -88,6 +88,10 @@ RTSpatialRefiner::RTSpatialRefiner(const RTSpatialRefinerConfig& config)
   loader_config.memory_quota = config_.wkb_parser_memory_quota;
 
   wkb_loader_->Init(loader_config);
+  // ReRT-Mux: gpu.rert_cache_index_reuse_refine_bvh, as it is when this refiner is created
+  if (RertReuseRefineBvhSwitch().load()) {
+    rert_refine_bvh_ = std::make_unique<RertRefineBvh<index_t>>();
+  }
 }
 
 void RTSpatialRefiner::Clear() {
@@ -98,6 +102,7 @@ void RTSpatialRefiner::Clear() {
 #endif
   wkb_loader_->Clear(stream);
   build_geometries_.Clear(stream);
+  if (rert_refine_bvh_) rert_refine_bvh_->Reset();  // ReRT-Mux
 }
 
 void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
@@ -122,6 +127,7 @@ void RTSpatialRefiner::FinishBuilding() {
   Stopwatch sw(true);
 #endif
   build_geometries_ = std::move(wkb_loader_->Finish(stream));
+  if (rert_refine_bvh_) rert_refine_bvh_->Reset();  // ReRT-Mux: new build side
   stream.sync();
 #ifdef GPUSPATIAL_PROFILING
   finish_building_ms_ = sw.stop();
@@ -201,6 +207,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   re_config.bvh_compact = config_.compact;
 
   relate_engine.set_config(re_config);
+  relate_engine.set_rert_refine_bvh(rert_refine_bvh_.get());  // ReRT-Mux
 
   rmm::device_uvector<uint32_t> d_build_indices(len, ctx.cuda_stream);
   CUDA_CHECK(cudaMemcpyAsync(d_build_indices.data(), build_indices,
@@ -312,6 +319,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
   re_config.bvh_fast_build = config_.prefer_fast_build;
   re_config.bvh_compact = config_.compact;
   relate_engine.set_config(re_config);
+  relate_engine.set_rert_refine_bvh(rert_refine_bvh_.get());  // ReRT-Mux
 
   // --- BACKGROUND TASK (CPU Phase) ---
   // This lambda handles: buildIndicesMap + WKB Parsing
@@ -483,6 +491,9 @@ void RTSpatialRefiner::buildIndicesMap(rmm::cuda_stream_view stream, INDEX_IT in
   detail::ReorderIndices(stream, index_begin, index_end, d_uniq_indices,
                          d_reordered_indices);
 }
+
+// ReRT-Mux
+void RertSetReuseRefineBvh(bool enable) { RertReuseRefineBvhSwitch().store(enable); }
 
 std::unique_ptr<SpatialRefiner> CreateRTSpatialRefiner(
     const RTSpatialRefinerConfig& config) {

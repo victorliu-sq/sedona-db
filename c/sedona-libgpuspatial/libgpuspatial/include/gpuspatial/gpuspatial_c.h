@@ -215,6 +215,11 @@ struct SedonaSpatialRefiner {
  */
 int GpuSpatialRefinerCreate(struct SedonaSpatialRefiner* refiner,
                             const struct GpuSpatialRefinerConfig* config);
+
+/** ReRT-Mux: whether refiners created from now on keep the refinement BVH of their build side
+ *  between calls (gpu.rert_cache_index_reuse_refine_bvh, see relate/rert_refine_bvh.hpp)
+ */
+void GpuSpatialRertSetReuseRefineBvh(bool enable);
 #ifdef __cplusplus
 }
 #endif

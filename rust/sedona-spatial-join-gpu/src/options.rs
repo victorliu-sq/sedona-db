@@ -52,6 +52,10 @@ extensions_options! {
 
         /// ReRT-Mux: reuse the geometries on the GPU and the BVH built by an earlier query (rert_cache_index_gpu.rs)
         pub rert_cache_index_reuse_index: bool, default = false
+
+        /// ReRT-Mux: build the BVH that the refinement traces once, over all the build side's polygons, instead of
+        /// once per refinement call over the polygons of its candidates (libgpuspatial relate/rert_refine_bvh.hpp)
+        pub rert_cache_index_reuse_refine_bvh: bool, default = false
     }
 }
 

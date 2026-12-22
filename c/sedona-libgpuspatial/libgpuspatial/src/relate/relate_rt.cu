@@ -22,6 +22,7 @@
 #include "gpuspatial/utils/helpers.cuh"
 #include "gpuspatial/utils/logger.hpp"
 #include "relate/relate_predicate.cuh"
+#include "relate/rert_refine_bvh.cuh"
 #include "rt/shaders/shader_id.hpp"
 
 #include "rmm/cuda_stream_view.hpp"
@@ -308,8 +309,13 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
                  return thrust::get<1>(tu1) < thrust::get<1>(tu2);
                });
 
-  rmm::device_uvector<INDEX_T> uniq_multi_poly_ids(ids_size, stream);
+  // ReRT-Mux: with gpu.rert_cache_index_reuse_refine_bvh, the BVH over all the build side's multi-polygons,
+  // built once (rert_refine_bvh.hpp); nullptr: build one from this call's candidates, as the library comes
+  auto* rert_shared = RertSharedRefineBVH(stream, multi_poly_array);
 
+  rmm::device_uvector<INDEX_T> uniq_multi_poly_ids(rert_shared ? 0 : ids_size, stream);
+
+  if (!rert_shared)  // ReRT-Mux
   thrust::copy(rmm::exec_policy_nosync(stream), multi_poly_ids.begin(),
                multi_poly_ids.end(), uniq_multi_poly_ids.begin());
 
@@ -321,7 +327,8 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
       cuda::std::distance(uniq_multi_poly_ids.begin(), uniq_multi_poly_ids_end), stream);
   uniq_multi_poly_ids.shrink_to_fit(stream);
 
-  auto bvh_bytes =
+  // ReRT-Mux: nothing to build with the shared BVH, so one batch
+  auto bvh_bytes = rert_shared ? size_t(0) :
       EstimateBVHSize(stream, multi_poly_array, ArrayView<INDEX_T>(uniq_multi_poly_ids),
                       config_.segs_per_aabb);
   size_t avail_bytes = std::max<size_t>(
@@ -341,6 +348,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     auto ids_end = std::min(ids_begin + batch_size, ids_size);
     auto ids_size_batch = ids_end - ids_begin;
 
+    if (!rert_shared) {  // ReRT-Mux: the shared BVH holds every multi-polygon
     // Extract multi polygon IDs in this batch
     uniq_multi_poly_ids.resize(ids_size_batch, stream);
 
@@ -355,6 +363,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
         cuda::std::distance(uniq_multi_poly_ids.begin(), uniq_multi_poly_ids_end),
         stream);
     uniq_multi_poly_ids.shrink_to_fit(stream);
+    }
 
     rmm::device_uvector<int> IMs(ids_size_batch, stream);
     rmm::device_buffer bvh_buffer(0, stream);
@@ -363,7 +372,8 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>> aabb_vertex_offsets(0, stream);
     rmm::device_uvector<INDEX_T> uniq_part_begins(0, stream);
 
-    auto handle =
+    // ReRT-Mux: the shared BVH, or one built from this batch's candidates
+    auto handle = rert_shared ? rert_shared->handle :
         BuildBVH(stream, multi_poly_array, ArrayView<INDEX_T>(uniq_multi_poly_ids),
                  config_.segs_per_aabb, bvh_buffer, aabb_multi_poly_ids, aabb_part_ids,
                  aabb_ring_ids, aabb_vertex_offsets, uniq_part_begins);
@@ -373,18 +383,28 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     params.points = point_array;
     params.multi_points = multi_point_array;
     params.multi_polygons = multi_poly_array;
-    params.uniq_multi_polygon_ids = ArrayView<INDEX_T>(uniq_multi_poly_ids);
     params.query_point_ids = point_ids.data() + ids_begin;
     params.query_multi_polygon_ids = multi_poly_ids.data() + ids_begin;
     params.query_size = ids_size_batch;
-    params.uniq_part_begins = ArrayView<INDEX_T>(uniq_part_begins);
     params.IMs = ArrayView<int>(IMs);
     params.handle = handle;
+    if (rert_shared) {  // ReRT-Mux
+      params.uniq_multi_polygon_ids = ArrayView<INDEX_T>(rert_shared->uniq_ids);
+      params.uniq_part_begins = ArrayView<INDEX_T>(rert_shared->uniq_part_begins);
+      params.aabb_multi_poly_ids = ArrayView<INDEX_T>(rert_shared->aabb_multi_poly_ids);
+      params.aabb_part_ids = ArrayView<INDEX_T>(rert_shared->aabb_part_ids);
+      params.aabb_ring_ids = ArrayView<INDEX_T>(rert_shared->aabb_ring_ids);
+      params.aabb_vertex_offsets =
+          ArrayView<thrust::pair<INDEX_T, INDEX_T>>(rert_shared->aabb_vertex_offsets);
+    } else {
+    params.uniq_multi_polygon_ids = ArrayView<INDEX_T>(uniq_multi_poly_ids);
+    params.uniq_part_begins = ArrayView<INDEX_T>(uniq_part_begins);
     params.aabb_multi_poly_ids = ArrayView<INDEX_T>(aabb_multi_poly_ids);
     params.aabb_part_ids = ArrayView<INDEX_T>(aabb_part_ids);
     params.aabb_ring_ids = ArrayView<INDEX_T>(aabb_ring_ids);
     params.aabb_vertex_offsets =
         ArrayView<thrust::pair<INDEX_T, INDEX_T>>(aabb_vertex_offsets);
+    }
 
     rmm::device_buffer params_buffer(sizeof(params_t), stream);
 

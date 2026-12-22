@@ -163,12 +163,13 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
             crate::rert_cache_index_gpu::BuildSide::of(
                 &self.indexed_batches,
                 format!(
-                    "{:?} {} {} {} {}",
+                    "{:?} {} {} {} {} {}",
                     self.indexed_batches[0].geom_array.sedona_type(),
                     self.probe_threads_count,
                     self.gpu_options.device_id,
                     self.gpu_options.compress_bvh,
-                    self.gpu_options.pipeline_batches
+                    self.gpu_options.pipeline_batches,
+                    self.gpu_options.rert_cache_index_reuse_refine_bvh
                 ),
             )
         } else {
@@ -205,6 +206,10 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         let mut index = GpuSpatialIndex::try_new(&gpu_options).map_err(|e| {
             DataFusionError::Execution(format!("Failed to initialize GPU Index: {e:?}"))
         })?;
+        // ReRT-Mux: the refiner reads this when it is created
+        sedona_libgpuspatial::rert_set_reuse_refine_bvh(
+            self.gpu_options.rert_cache_index_reuse_refine_bvh,
+        );
         let mut refiner = GpuSpatialRefiner::try_new(&gpu_options).map_err(|e| {
             DataFusionError::Execution(format!("Failed to initialize GPU Refiner: {e:?}"))
         })?;

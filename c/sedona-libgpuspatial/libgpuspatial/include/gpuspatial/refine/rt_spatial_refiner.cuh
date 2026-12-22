@@ -103,6 +103,8 @@ class RTSpatialRefiner : public SpatialRefiner {
   std::shared_ptr<ThreadPool> thread_pool_;
   std::unique_ptr<ParallelWkbLoader<point_t, index_t>> wkb_loader_;
   dev_geometries_t build_geometries_;
+  // ReRT-Mux: the refinement BVH of build_geometries_, kept between calls (rert_refine_bvh.hpp); null: off
+  std::unique_ptr<RertRefineBvh<index_t>> rert_refine_bvh_;
 #ifdef GPUSPATIAL_PROFILING
   double push_build_ms_ = 0.0f;
   double finish_building_ms_ = 0.0f;
