@@ -336,6 +336,7 @@ impl BuildSideBatchesCollector {
                 &self.spatial_predicate,
                 self.join_provider.evaluated_array_factory(),
             );
+            let compact = self.join_provider.compact_build_batches(); // ReRT-Mux
             let bbox_sampler = BoundingBoxSampler::try_new(
                 self.spatial_join_options.min_index_side_bbox_samples,
                 self.spatial_join_options.max_index_side_bbox_samples,
@@ -345,7 +346,12 @@ impl BuildSideBatchesCollector {
             )?;
             join_set.spawn(async move {
                 let evaluated_stream =
-                    create_evaluated_build_stream(stream, evaluator, metrics.time_taken.clone());
+                    create_evaluated_build_stream(
+                    stream,
+                    evaluator,
+                    metrics.time_taken.clone(),
+                    compact, // ReRT-Mux
+                );
                 let result = collector
                     .collect(evaluated_stream, reservation, bbox_sampler, metrics)
                     .await;
@@ -388,6 +394,7 @@ impl BuildSideBatchesCollector {
                 &self.spatial_predicate,
                 self.join_provider.evaluated_array_factory(),
             );
+            let compact = self.join_provider.compact_build_batches(); // ReRT-Mux
             let bbox_sampler = BoundingBoxSampler::try_new(
                 self.spatial_join_options.min_index_side_bbox_samples,
                 self.spatial_join_options.max_index_side_bbox_samples,
@@ -397,7 +404,12 @@ impl BuildSideBatchesCollector {
             )?;
 
             let evaluated_stream =
-                create_evaluated_build_stream(stream, evaluator, metrics.time_taken.clone());
+                create_evaluated_build_stream(
+                    stream,
+                    evaluator,
+                    metrics.time_taken.clone(),
+                    compact, // ReRT-Mux
+                );
             let result = self
                 .collect(evaluated_stream, reservation, bbox_sampler, metrics)
                 .await?;

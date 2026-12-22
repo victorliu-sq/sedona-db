@@ -43,6 +43,12 @@ extensions_options! {
 
         /// Compress BVH to reduce memory usage (may reduce performance)
         pub compress_bvh: bool, default = false
+
+        /// ReRT-Mux: do not copy the build side into compact buffers before it is evaluated (rert_cache_index.rs)
+        pub rert_cache_index_skip_copy: bool, default = false
+
+        /// ReRT-Mux: reuse the bounding boxes computed by an earlier query (rert_cache_index.rs)
+        pub rert_cache_index_reuse_bb: bool, default = false
     }
 }
 

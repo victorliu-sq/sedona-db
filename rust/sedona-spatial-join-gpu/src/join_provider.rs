@@ -84,7 +84,16 @@ impl SpatialJoinProvider for GpuSpatialJoinProvider {
     }
 
     fn evaluated_array_factory(&self) -> Arc<dyn EvaluatedGeometryArrayFactory> {
+        // ReRT-Mux: with gpu.rert_cache_index_reuse_bb, the same factory behind a cache of its boxes
+        if self.gpu_options.rert_cache_index_reuse_bb {
+            return Arc::new(crate::rert_cache_index::RertCachingGeometryArrayFactory);
+        }
         Arc::new(DefaultGeometryArrayFactory)
+    }
+
+    // ReRT-Mux: with gpu.rert_cache_index_skip_copy, the build side stays in the buffers it arrives in
+    fn compact_build_batches(&self) -> bool {
+        !self.gpu_options.rert_cache_index_skip_copy
     }
 }
 

@@ -125,6 +125,7 @@ pub(crate) fn create_evaluated_build_stream(
     stream: SendableRecordBatchStream,
     evaluator: Arc<dyn OperandEvaluator>,
     evaluation_time: metrics::Time,
+    compact: bool, // ReRT-Mux: false leaves the batches in the buffers they arrive in
 ) -> SendableEvaluatedBatchStream {
     // Enable gc_view_arrays for build-side since build-side batches needs to be long-lived
     // in memory during the join process. Poorly managed sparse view arrays could lead to
@@ -133,7 +134,7 @@ pub(crate) fn create_evaluated_build_stream(
         stream,
         BuildSideEvaluator { evaluator },
         evaluation_time,
-        true,
+        compact,
     ))
 }
 

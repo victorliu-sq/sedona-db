@@ -63,6 +63,12 @@ pub trait SpatialJoinProvider: std::fmt::Debug + Send + Sync {
     ) -> usize;
 
     fn evaluated_array_factory(&self) -> Arc<dyn EvaluatedGeometryArrayFactory>;
+
+    /// ReRT-Mux: whether build-side batches are copied into compact buffers before they are evaluated
+    /// (see create_evaluated_build_stream); a provider may turn the copy off.
+    fn compact_build_batches(&self) -> bool {
+        true
+    }
 }
 
 /// Default implementation of the [SpatialJoinProvider]
