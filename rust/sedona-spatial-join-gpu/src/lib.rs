@@ -18,6 +18,7 @@
 mod index;
 mod join_provider;
 mod rert_cache_index; // ReRT-Mux
+mod rert_cache_index_gpu; // ReRT-Mux
 
 pub mod options;
 pub mod physical_planner;

@@ -158,6 +158,40 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
                 AtomicUsize::new(self.probe_threads_count),
             )?));
         }
+        // ReRT-Mux: with gpu.rert_cache_index_reuse_index, what an earlier query built for these geometries
+        let rert_build_side = if self.gpu_options.rert_cache_index_reuse_index {
+            crate::rert_cache_index_gpu::BuildSide::of(
+                &self.indexed_batches,
+                format!(
+                    "{:?} {} {} {} {}",
+                    self.indexed_batches[0].geom_array.sedona_type(),
+                    self.probe_threads_count,
+                    self.gpu_options.device_id,
+                    self.gpu_options.compress_bvh,
+                    self.gpu_options.pipeline_batches
+                ),
+            )
+        } else {
+            None
+        };
+        if let Some((index, refiner, data_id_to_batch_pos)) =
+            rert_build_side.as_ref().and_then(|side| side.lookup())
+        {
+            let visited_build_side = self.build_visited_bitmaps()?;
+            return Ok(Arc::new(GPUSpatialIndex {
+                schema: self.schema.clone(),
+                index,
+                refiner,
+                spatial_predicate: self.spatial_predicate.clone(),
+                indexed_batches: self
+                    .indexed_batches
+                    .drain(0..self.indexed_batches.len())
+                    .collect(),
+                data_id_to_batch_pos,
+                visited_build_side,
+                probe_threads_counter: AtomicUsize::new(self.probe_threads_count),
+            }));
+        }
         let build_timer = self.metrics.build_time.timer();
         let gpu_options = GpuSpatialOptions {
             cuda_use_memory_pool: self.gpu_options.use_memory_pool,
@@ -242,11 +276,16 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         })?;
         build_timer.done();
         let visited_build_side = self.build_visited_bitmaps()?;
+        // ReRT-Mux: keep what was built (only with gpu.rert_cache_index_reuse_index)
+        let (index, refiner) = (Arc::new(index), Arc::new(refiner));
+        if let Some(side) = rert_build_side {
+            side.store(&index, &refiner);
+        }
         // Build index for rectangle queries
         Ok(Arc::new(GPUSpatialIndex {
             schema: self.schema.clone(),
-            index: Arc::new(index),
-            refiner: Arc::new(refiner),
+            index,
+            refiner,
             spatial_predicate: self.spatial_predicate.clone(),
             indexed_batches: self
                 .indexed_batches

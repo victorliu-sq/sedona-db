@@ -49,6 +49,9 @@ extensions_options! {
 
         /// ReRT-Mux: reuse the bounding boxes computed by an earlier query (rert_cache_index.rs)
         pub rert_cache_index_reuse_bb: bool, default = false
+
+        /// ReRT-Mux: reuse the geometries on the GPU and the BVH built by an earlier query (rert_cache_index_gpu.rs)
+        pub rert_cache_index_reuse_index: bool, default = false
     }
 }
 

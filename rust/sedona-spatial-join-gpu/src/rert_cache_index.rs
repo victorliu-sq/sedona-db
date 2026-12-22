@@ -65,7 +65,7 @@ static LOG: LazyLock<bool> = LazyLock::new(|| std::env::var_os("RERT_CACHE_INDEX
 
 /// (buffer index, offset, length) of a view that does not hold its bytes inline.
 #[inline]
-fn view_parts(view: u128) -> (usize, u32, u32) {
+pub(crate) fn view_parts(view: u128) -> (usize, u32, u32) {
     ((view >> 64) as u32 as usize, (view >> 96) as u32, view as u32)
 }
 
