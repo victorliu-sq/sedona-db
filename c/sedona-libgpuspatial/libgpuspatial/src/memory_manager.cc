@@ -120,7 +120,12 @@ size_t MemoryManager::get_available_device_memory() const {
   size_t used = tracker_->get_allocated_bytes();
 
   // Safety Buffer: 5% of TOTAL capacity (not just pool capacity)
-  size_t safe_limit = static_cast<size_t>(avail_bytes * 0.95);
+  // ReRT-Mux: bug fix.  This took the device memory that is FREE now, not the TOTAL: the pool's own memory is not
+  // free, so once the pool had grown over the rest of the device the result was 0 for good, however much of the pool
+  // was unused.  The line above and memory_manager.hpp both say TOTAL; this now takes it.
+  // (Total counts what other processes hold on the device: right when this process has the device to itself.)
+  size_t total_bytes = rmm::available_device_memory().second;
+  size_t safe_limit = static_cast<size_t>(total_bytes * 0.95);
 
   return (used < safe_limit) ? (safe_limit - used) : 0;
 }
