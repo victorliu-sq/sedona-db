@@ -59,6 +59,11 @@ class MemoryManager {
    */
   void Shutdown();
 
+  /** ReRT-Mux: device memory handed out and not returned, in bytes (rert_memory_ledger.hpp) */
+  size_t rert_in_use_bytes() const {
+    return is_initialized_ && tracker_.has_value() ? tracker_->get_allocated_bytes() : 0;
+  }
+
  private:
   MemoryManager() = default;
   ~MemoryManager();

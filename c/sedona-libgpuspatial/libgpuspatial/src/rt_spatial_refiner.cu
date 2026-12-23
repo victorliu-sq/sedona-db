@@ -15,6 +15,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+#include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/loader/parallel_wkb_loader.hpp"
 #include "gpuspatial/refine/rt_spatial_refiner.cuh"
 #include "gpuspatial/relate/relate_engine.cuh"
@@ -108,6 +109,7 @@ void RTSpatialRefiner::Clear() {
 void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:wkb_to_gpu");
+  RertMemoryLedgerScope rert_ledger("refiner.push_build", build_array->length);  // ReRT-Mux: a = build geometries
   auto stream = rmm::cuda_stream_default;
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
@@ -122,6 +124,7 @@ void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
 void RTSpatialRefiner::FinishBuilding() {
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:wkb_to_gpu");
+  RertMemoryLedgerScope rert_ledger("refiner.finish_building");  // ReRT-Mux
   auto stream = rmm::cuda_stream_default;
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
@@ -157,6 +160,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   // device, the refinement, the results back (NVTX ranges, no-ops without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   std::optional<Instrument::Range> rert_range;
   rert_range.emplace("rert:wkb_to_gpu");
+  RertMemoryLedgerScope rert_ledger("refiner.refine", len);  // ReRT-Mux: a = candidate pairs
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
 #endif
@@ -263,6 +267,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
                                            Predicate predicate, uint32_t* build_indices,
                                            uint32_t* probe_indices, uint32_t len) {
   if (len == 0) return 0;
+  RertMemoryLedgerScope rert_ledger("refiner.refine_pipelined", len);  // ReRT-Mux: a = candidate pairs
   auto main_stream = stream_pool_->get_stream();
 
   rmm::device_uvector<uint32_t> d_build_indices(len, main_stream);

@@ -16,6 +16,7 @@
 // specific language governing permissions and limitations
 // under the License.
 #include "gpuspatial/index/rt_spatial_index.cuh"
+#include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
 #include "gpuspatial/rt/launch_parameters.cuh"
 #include "gpuspatial/utils/launcher.hpp"
@@ -293,6 +294,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::PushBuild(const box_t* rects, uint32_t n_r
   if (n_rects == 0) return;
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:build_index");
+  RertMemoryLedgerScope rert_ledger("index.push_build", n_rects);  // ReRT-Mux: a = build boxes
   auto stream = rmm::cuda_stream_default;
   auto prev_size = rects_.size();
 
@@ -312,6 +314,7 @@ template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:build_index");
+  RertMemoryLedgerScope rert_ledger("index.finish_building");  // ReRT-Mux
   auto stream = rmm::cuda_stream_default;
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
@@ -367,6 +370,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
   if (n_rects == 0) return;
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:filter");
+  RertMemoryLedgerScope rert_ledger("index.probe", n_rects);  // ReRT-Mux: a = probe boxes
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
 #endif

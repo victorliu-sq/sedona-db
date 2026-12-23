@@ -137,6 +137,7 @@ message("-- Config shader PTX files ${PTX_FILES}")
 add_library(gpuspatial
             src/rt/rt_engine.cpp
             src/memory_manager.cc
+            src/rert_memory_ledger.cc
             src/relate_engine.cu
             src/relate/relate_bvh.cu
             src/relate/relate_rt.cu

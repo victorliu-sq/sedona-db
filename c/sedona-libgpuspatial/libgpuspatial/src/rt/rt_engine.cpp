@@ -18,6 +18,7 @@
 #include "gpuspatial/utils/cuda_utils.hpp"
 #include "gpuspatial/utils/exception.hpp"
 #include "gpuspatial/utils/logger.hpp"
+#include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
 
 #include "rt/shaders/shader_config.hpp"
@@ -176,6 +177,9 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
       num_prims, blas_buffer_sizes.tempSizeInBytes / 1024 / 1024,
       blas_buffer_sizes.outputSizeInBytes / 1024 / 1024);
 
+  // ReRT-Mux: a = boxes, b = the scratch space OptiX asks for, c = the BVH before compaction
+  RertMemoryLedger("bvh.sizes", "at", num_prims, blas_buffer_sizes.tempSizeInBytes,
+                   blas_buffer_sizes.outputSizeInBytes);
   rmm::device_buffer temp_buf(blas_buffer_sizes.tempSizeInBytes, cuda_stream);
 
   if (compact) {
@@ -193,6 +197,8 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
 
     auto size = compacted_size.value(cuda_stream);
     out_buf.resize(size, cuda_stream);
+    // ReRT-Mux: a = boxes, b = the BVH after compaction; scratch, uncompacted and compacted BVH are all held here
+    RertMemoryLedger("bvh.compacted", "at", num_prims, size);
     OPTIX_CHECK(optixAccelCompact(optix_context_, cuda_stream, traversable,
                                   reinterpret_cast<CUdeviceptr>(out_buf.data()),
                                   out_buf.size(), &traversable));
