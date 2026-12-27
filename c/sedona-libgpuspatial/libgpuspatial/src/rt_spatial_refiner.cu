@@ -161,6 +161,9 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   std::optional<Instrument::Range> rert_range;
   rert_range.emplace("rert:wkb_to_gpu");
   RertMemoryLedgerScope rert_ledger("refiner.refine", len);  // ReRT-Mux: a = candidate pairs
+  // ReRT-Mux: the three steps of a refinement, one after the other (the same as the stage markers)
+  std::optional<RertMemoryLedgerScope> rert_step;
+  rert_step.emplace("refiner.refine.load");
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
 #endif
@@ -199,6 +202,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
       GeometryTypeToString(probe_geoms.get_geometry_type()).c_str());
 
   rert_range.emplace("rert:refine");
+  rert_step.emplace("refiner.refine.evaluate");  // ReRT-Mux
 #ifdef GPUSPATIAL_PROFILING
   sw.start();
 #endif
@@ -232,6 +236,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   sw.start();
 #endif
   rert_range.emplace("rert:copy_result");
+  rert_step.emplace("refiner.refine.copy_result");  // ReRT-Mux
   d_probe_indices.resize(new_size, ctx.cuda_stream);
 
   thrust::gather(rmm::exec_policy_nosync(ctx.cuda_stream),
