@@ -178,6 +178,23 @@ pub(crate) fn probe(
     let pairs = index
         .rert_probe_point_wkb(&runs)
         .map_err(|e| DataFusionError::Execution(format!("GPU spatial query failed: {:?}", e)))?;
+    if pairs.is_none() {
+        // The device found a value that is not a little-endian 2D point.  A big-endian one is still valid
+        // WKB (the caller decodes the batch on the CPU); anything else in 21 bytes is not, and with
+        // gpu.rert_point_wkb_check_on_gpu nothing has validated it before this.
+        let big_endian_point = [0u8, 0, 0, 0, 1];
+        let little_endian_point = [1u8, 1, 0, 0, 0];
+        for run in &runs {
+            for wkb in run.chunks_exact(POINT_WKB_BYTES as usize) {
+                if wkb[..5] != little_endian_point && wkb[..5] != big_endian_point {
+                    return Err(DataFusionError::Execution(format!(
+                        "Invalid WKB: 21 bytes that are not a 2D point (header {:02x?})",
+                        &wkb[..5]
+                    )));
+                }
+            }
+        }
+    }
     if *LOG {
         eprintln!(
             "rert_gpu_decode_point_wkb probe: {} rows sent in {} runs, {}",

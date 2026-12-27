@@ -64,6 +64,12 @@ extensions_options! {
         /// ReRT-Mux: ST_GeomFromWKB validates an array of 2D points by their five-byte headers, without parsing
         /// each point (sedona-functions st_geomfromwkb.rs). One value per process, set when a GPU join is planned
         pub rert_point_wkb_header_check: bool, default = false
+
+        /// ReRT-Mux: with gpu.rert_gpu_decode_point_wkb, ST_GeomFromWKB does not validate an array of 21-byte
+        /// values at all: the device checks their headers when it decodes them, and the join reports a value
+        /// that is not a point's WKB. An array that never reaches the probe side of a GPU join goes unvalidated.
+        /// One value per process, set when a GPU join is planned
+        pub rert_point_wkb_check_on_gpu: bool, default = false
     }
 }
 
