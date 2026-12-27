@@ -34,7 +34,7 @@
 //! on the CPU, as before.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow_array::{Array, ArrayRef, BinaryViewArray};
 use datafusion::logical_expr::ColumnarValue;
@@ -51,6 +51,10 @@ use crate::rert_cache_index::view_parts;
 const POINT_WKB_BYTES: u32 = 21;
 /// A batch whose points lie in more runs of consecutive bytes than this is decoded on the CPU.
 const MOST_RUNS: usize = 1024;
+
+/// RERT_GPU_DECODE_POINT_WKB_LOG=1 in the environment: one line on stderr per evaluated array and per probe.
+static LOG: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("RERT_GPU_DECODE_POINT_WKB_LOG").is_some());
 
 /// The factory given at construction, except that an array that looks like points is left undecoded.
 #[derive(Debug)]
@@ -83,6 +87,15 @@ impl EvaluatedGeometryArrayFactory for RertUndecodedPointsFactory {
                         && views.views()[0] as u32 == POINT_WKB_BYTES
                         && views.views()[rows - 1] as u32 == POINT_WKB_BYTES
                 });
+        if *LOG {
+            eprintln!(
+                "rert_gpu_decode_point_wkb evaluate: {} rows of {:?}, nulls {}, {}",
+                geometry_array.len(),
+                geometry_array.data_type(),
+                geometry_array.null_count(),
+                if looks_like_points { "left undecoded" } else { "decoded on the CPU" }
+            );
+        }
         if !looks_like_points {
             return self.decoder.try_new_evaluated_array(
                 geometry_array,
@@ -151,10 +164,22 @@ pub(crate) fn probe(
     if views.null_count() != 0 {
         return Ok(None);
     }
-    let Some(runs) = point_runs(views, range) else {
+    let Some(runs) = point_runs(views, range.clone()) else {
+        if *LOG {
+            eprintln!("rert_gpu_decode_point_wkb probe: {} rows, not runs of points", range.len());
+        }
         return Ok(None);
     };
-    index
+    let pairs = index
         .rert_probe_point_wkb(&runs)
-        .map_err(|e| DataFusionError::Execution(format!("GPU spatial query failed: {:?}", e)))
+        .map_err(|e| DataFusionError::Execution(format!("GPU spatial query failed: {:?}", e)))?;
+    if *LOG {
+        eprintln!(
+            "rert_gpu_decode_point_wkb probe: {} rows in {} runs, {}",
+            range.len(),
+            runs.len(),
+            if pairs.is_some() { "decoded on the GPU" } else { "refused by the GPU" }
+        );
+    }
+    Ok(pairs)
 }
