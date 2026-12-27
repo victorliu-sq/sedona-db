@@ -17,7 +17,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     vec,
 };
@@ -38,51 +38,29 @@ use sedona_schema::{
 
 use crate::{executor::WkbExecutor, st_setsrid::SRIDifiedKernel};
 
-/// ReRT-Mux: how ST_GeomFromWKB validates an array in which every value is 21 bytes long, the
-/// length of the WKB of a 2D point (the GPU join's planner sets it from the session's options):
-/// * 0: like any other array, by parsing every value;
-/// * 1 (gpu.rert_point_wkb_header_check): by the five-byte header of every value;
-/// * 2 (gpu.rert_point_wkb_check_on_gpu): not at all here. The GPU join checks the headers on the
-///   device when it decodes the points (sedona-spatial-join-gpu rert_gpu_decode_point_wkb.rs), so
-///   an array that does not reach the probe side of a GPU join is not validated.
-static RERT_POINT_WKB_CHECK: AtomicU8 = AtomicU8::new(0);
+/// ReRT-Mux: whether ST_GeomFromWKB skips the validation of an array in which every value is 21
+/// bytes long, the length of the WKB of a 2D point (gpu.rert_skip_point_wkb_check; the GPU join's
+/// planner sets it from the session's options). Nothing is lost when the array goes on to the
+/// probe side of a GPU join with gpu.rert_gpu_decode_point_wkb: the device checks the header of
+/// every point when it decodes them and the join reports a value that is not a point's WKB
+/// (sedona-spatial-join-gpu rert_gpu_decode_point_wkb.rs). An array that goes anywhere else is
+/// not validated.
+static RERT_SKIP_POINT_WKB_CHECK: AtomicBool = AtomicBool::new(false);
 
-/// ReRT-Mux: see [`RERT_POINT_WKB_CHECK`]. One value per process.
-pub fn rert_set_point_wkb_check(mode: u8) {
-    RERT_POINT_WKB_CHECK.store(mode, Ordering::Relaxed);
+/// ReRT-Mux: see [`RERT_SKIP_POINT_WKB_CHECK`]. One value per process.
+pub fn rert_set_skip_point_wkb_check(on: bool) {
+    RERT_SKIP_POINT_WKB_CHECK.store(on, Ordering::Relaxed);
 }
 
-/// ReRT-Mux: true if `arg` is an array without nulls in which every value is the WKB of a
-/// little-endian 2D point: 21 bytes that start with 01 01 00 00 00 (byte order, geometry type).
-/// The sixteen bytes that follow are the two coordinates, and any sixteen bytes are two
-/// coordinates, so such a value is valid WKB and there is nothing left to parse.
-fn rert_all_le_2d_points(arg: &ColumnarValue, lengths_only: bool) -> bool {
+/// ReRT-Mux: true if `arg` is an array without nulls in which every value is 21 bytes long.
+fn rert_all_point_sized(arg: &ColumnarValue) -> bool {
     let ColumnarValue::Array(array) = arg else {
         return false;
     };
     let Some(views) = array.as_any().downcast_ref::<BinaryViewArray>() else {
         return false;
     };
-    if views.null_count() != 0 {
-        return false;
-    }
-    if lengths_only {
-        return views.views().iter().all(|view| *view as u32 == 21);
-    }
-    let buffers = views.data_buffers();
-    views.views().iter().all(|view| {
-        // a view of more than 12 bytes: length, the first four bytes, buffer index, offset
-        let len = *view as u32;
-        let prefix = (*view >> 32) as u32;
-        let buffer_index = (*view >> 64) as u32 as usize;
-        let offset = (*view >> 96) as u32 as usize;
-        len == 21
-            && prefix == 0x0000_0101
-            && buffers
-                .get(buffer_index)
-                .and_then(|buffer| buffer.as_slice().get(offset + 4))
-                == Some(&0)
-    })
+    views.null_count() == 0 && views.views().iter().all(|view| *view as u32 == 21)
 }
 
 /// ST_GeomFromWKB() scalar UDF implementation
@@ -224,9 +202,10 @@ impl SedonaScalarKernel for STGeomFromWKB {
                 return executor.finish(Arc::new(builder.finish()));
             }
 
-            // ReRT-Mux: an array of 2D points is validated by its headers, without parsing
-            let rert_mode = RERT_POINT_WKB_CHECK.load(Ordering::Relaxed);
-            if !(rert_mode != 0 && rert_all_le_2d_points(&args[0], rert_mode == 2)) {
+            // ReRT-Mux: an array of point-sized values is left for the GPU join to validate
+            if !(RERT_SKIP_POINT_WKB_CHECK.load(Ordering::Relaxed)
+                && rert_all_point_sized(&args[0]))
+            {
                 executor.execute_wkb_void(|_maybe_item| Ok(()))?;
             }
         }

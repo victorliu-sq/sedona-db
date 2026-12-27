@@ -181,7 +181,7 @@ pub(crate) fn probe(
     if pairs.is_none() {
         // The device found a value that is not a little-endian 2D point.  A big-endian one is still valid
         // WKB (the caller decodes the batch on the CPU); anything else in 21 bytes is not, and with
-        // gpu.rert_point_wkb_check_on_gpu nothing has validated it before this.
+        // gpu.rert_skip_point_wkb_check nothing has validated it before this.
         let big_endian_point = [0u8, 0, 0, 0, 1];
         let little_endian_point = [1u8, 1, 0, 0, 0];
         for run in &runs {
