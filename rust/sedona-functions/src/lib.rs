@@ -42,6 +42,7 @@ mod st_geometryn;
 mod st_geometrytype;
 mod st_geomfromewkb;
 mod st_geomfromwkb;
+pub use st_geomfromwkb::rert_set_point_wkb_header_check; // ReRT-Mux
 mod st_geomfromwkt;
 mod st_haszm;
 mod st_interiorringn;

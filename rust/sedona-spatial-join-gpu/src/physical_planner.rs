@@ -104,6 +104,10 @@ impl SpatialJoinPhysicalPlanner for GpuSpatialJoinPhysicalPlanner {
             args.join_options,
         )?;
         let exec =
+            // ReRT-Mux
+            sedona_functions::rert_set_point_wkb_header_check(
+                gpu_options.rert_point_wkb_header_check,
+            );
             exec.with_spatial_join_provider(Arc::new(GpuSpatialJoinProvider::new(gpu_options)));
 
         if should_swap {

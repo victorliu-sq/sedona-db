@@ -14,9 +14,15 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-use std::{sync::Arc, vec};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    vec,
+};
 
-use arrow_array::builder::BinaryViewBuilder;
+use arrow_array::{Array, BinaryViewArray, builder::BinaryViewBuilder};
 use arrow_schema::DataType;
 use datafusion_common::error::{DataFusionError, Result};
 use datafusion_expr::{ColumnarValue, Volatility};
@@ -31,6 +37,45 @@ use sedona_schema::{
 };
 
 use crate::{executor::WkbExecutor, st_setsrid::SRIDifiedKernel};
+
+/// ReRT-Mux: whether ST_GeomFromWKB validates an array of 2D points by their headers alone
+/// (gpu.rert_point_wkb_header_check; the GPU join's planner sets it from the session's options).
+static RERT_POINT_WKB_HEADER_CHECK: AtomicBool = AtomicBool::new(false);
+
+/// ReRT-Mux: see [`RERT_POINT_WKB_HEADER_CHECK`]. One value per process.
+pub fn rert_set_point_wkb_header_check(on: bool) {
+    RERT_POINT_WKB_HEADER_CHECK.store(on, Ordering::Relaxed);
+}
+
+/// ReRT-Mux: true if `arg` is an array without nulls in which every value is the WKB of a
+/// little-endian 2D point: 21 bytes that start with 01 01 00 00 00 (byte order, geometry type).
+/// The sixteen bytes that follow are the two coordinates, and any sixteen bytes are two
+/// coordinates, so such a value is valid WKB and there is nothing left to parse.
+fn rert_all_le_2d_points(arg: &ColumnarValue) -> bool {
+    let ColumnarValue::Array(array) = arg else {
+        return false;
+    };
+    let Some(views) = array.as_any().downcast_ref::<BinaryViewArray>() else {
+        return false;
+    };
+    if views.null_count() != 0 {
+        return false;
+    }
+    let buffers = views.data_buffers();
+    views.views().iter().all(|view| {
+        // a view of more than 12 bytes: length, the first four bytes, buffer index, offset
+        let len = *view as u32;
+        let prefix = (*view >> 32) as u32;
+        let buffer_index = (*view >> 64) as u32 as usize;
+        let offset = (*view >> 96) as u32 as usize;
+        len == 21
+            && prefix == 0x0000_0101
+            && buffers
+                .get(buffer_index)
+                .and_then(|buffer| buffer.as_slice().get(offset + 4))
+                == Some(&0)
+    })
+}
 
 /// ST_GeomFromWKB() scalar UDF implementation
 ///
@@ -171,7 +216,12 @@ impl SedonaScalarKernel for STGeomFromWKB {
                 return executor.finish(Arc::new(builder.finish()));
             }
 
-            executor.execute_wkb_void(|_maybe_item| Ok(()))?;
+            // ReRT-Mux: an array of 2D points is validated by its headers, without parsing
+            if !(RERT_POINT_WKB_HEADER_CHECK.load(Ordering::Relaxed)
+                && rert_all_le_2d_points(&args[0]))
+            {
+                executor.execute_wkb_void(|_maybe_item| Ok(()))?;
+            }
         }
 
         args[0].cast_to(self.out_type.storage_type(), None)

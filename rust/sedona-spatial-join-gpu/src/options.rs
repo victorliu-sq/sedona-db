@@ -60,6 +60,10 @@ extensions_options! {
         /// ReRT-Mux: when a probe batch holds only 2D points, do not decode them on the CPU: their WKB goes to
         /// the GPU as it is and the device reads the coordinates (rert_gpu_decode_point_wkb.rs)
         pub rert_gpu_decode_point_wkb: bool, default = false
+
+        /// ReRT-Mux: ST_GeomFromWKB validates an array of 2D points by their five-byte headers, without parsing
+        /// each point (sedona-functions st_geomfromwkb.rs). One value per process, set when a GPU join is planned
+        pub rert_point_wkb_header_check: bool, default = false
     }
 }
 
