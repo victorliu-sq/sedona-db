@@ -26,7 +26,8 @@
 //!
 //! * [`RertUndecodedPointsFactory`] leaves an array that looks like points undecoded
 //!   (`EvaluatedGeometryArray::rert_new_undecoded`): nothing is computed from it until something asks.
-//! * [`probe`] hands the WKB of such an array to the device as it is (`rert_probe_point_wkb`).
+//! * [`probe`] hands the WKB of such an array to the device as it is (`rert_probe_point_wkb`); bytes that
+//!   lie scattered over many buffers are copied into one piece first.
 //!
 //! Whatever else asks for the boxes or the readers of an undecoded array (the build side, a spill, a
 //! partitioned probe) gets them from the original factory on first use, and so does this file when the
@@ -49,8 +50,10 @@ use crate::rert_cache_index::view_parts;
 
 /// The length of the WKB of a 2D point.
 const POINT_WKB_BYTES: u32 = 21;
-/// A batch whose points lie in more runs of consecutive bytes than this is decoded on the CPU.
-const MOST_RUNS: usize = 1024;
+/// A batch whose points lie in more runs of consecutive bytes than this is first copied into one run on the
+/// host (a copy of the bytes, 21 a point; nothing is parsed), so that the device is sent one piece and not
+/// thousands of small ones.
+const MOST_RUNS: usize = 64;
 
 /// RERT_GPU_DECODE_POINT_WKB_LOG=1 in the environment: one line on stderr per evaluated array and per probe.
 static LOG: LazyLock<bool> =
@@ -112,7 +115,7 @@ impl EvaluatedGeometryArrayFactory for RertUndecodedPointsFactory {
 }
 
 /// The rows `range` of `array` as runs of consecutive 21-byte WKBs, in row order; `None` if some row is
-/// not 21 bytes long or the rows lie in more than [`MOST_RUNS`] runs.
+/// not 21 bytes long.
 fn point_runs(array: &BinaryViewArray, range: Range<usize>) -> Option<Vec<&[u8]>> {
     let buffers = array.data_buffers();
     let step = POINT_WKB_BYTES as usize;
@@ -126,12 +129,7 @@ fn point_runs(array: &BinaryViewArray, range: Range<usize>) -> Option<Vec<&[u8]>
         let offset = offset as usize;
         match runs.last_mut() {
             Some(run) if run.0 == buffer_index && run.1 + run.2 == offset => run.2 += step,
-            _ => {
-                if runs.len() == MOST_RUNS {
-                    return None;
-                }
-                runs.push((buffer_index, offset, step));
-            }
+            _ => runs.push((buffer_index, offset, step)),
         }
     }
     runs.into_iter()
@@ -170,12 +168,19 @@ pub(crate) fn probe(
         }
         return Ok(None);
     };
+    let gathered: Vec<u8>;
+    let runs = if runs.len() > MOST_RUNS {
+        gathered = runs.concat();
+        vec![gathered.as_slice()]
+    } else {
+        runs
+    };
     let pairs = index
         .rert_probe_point_wkb(&runs)
         .map_err(|e| DataFusionError::Execution(format!("GPU spatial query failed: {:?}", e)))?;
     if *LOG {
         eprintln!(
-            "rert_gpu_decode_point_wkb probe: {} rows in {} runs, {}",
+            "rert_gpu_decode_point_wkb probe: {} rows sent in {} runs, {}",
             range.len(),
             runs.len(),
             if pairs.is_some() { "decoded on the GPU" } else { "refused by the GPU" }
