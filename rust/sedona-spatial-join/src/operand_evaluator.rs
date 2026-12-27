@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 use core::fmt;
-use std::{mem::transmute, sync::Arc};
+use std::{
+    mem::transmute,
+    sync::{Arc, OnceLock},
+};
 
 use arrow::compute::{concat as arrow_concat, interleave as arrow_interleave};
 use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch};
@@ -175,9 +178,61 @@ pub struct EvaluatedGeometryArray {
     /// the interfaces safe. The buffers in `geometry_array` are allocated on the heap and won't be moved when
     /// the GeometryBatchResult is moved, so we don't need to worry about pinning.
     wkbs: Vec<Option<Wkb<'static>>>,
+    /// ReRT-Mux: set by [`EvaluatedGeometryArray::rert_new_undecoded`]. `rects` and `wkbs` are then
+    /// empty, and the accessors read them from the array this decodes on first use.
+    rert_undecoded: Option<RertUndecoded>,
+}
+
+/// ReRT-Mux: how to decode the geometries of an array that was evaluated without decoding them.
+struct RertUndecoded {
+    decoder: Arc<dyn EvaluatedGeometryArrayFactory>,
+    decoded: OnceLock<Box<EvaluatedGeometryArray>>,
 }
 
 impl EvaluatedGeometryArray {
+    /// ReRT-Mux: an evaluated array that holds the geometries as they arrived and nothing computed
+    /// from them. A consumer that never asks for the rectangles or the WKB readers (the GPU join
+    /// when the device decodes the points itself, gpu.rert_gpu_decode_point_wkb) pays nothing for
+    /// them; the first one that asks has `decoder` compute both, so every other path stays correct.
+    pub fn rert_new_undecoded(
+        geometry_array: ArrayRef,
+        sedona_type: &SedonaType,
+        decoder: Arc<dyn EvaluatedGeometryArrayFactory>,
+    ) -> Self {
+        Self {
+            sedona_type: sedona_type.clone(),
+            geometry_array,
+            rects: Vec::new(),
+            distance: None,
+            wkbs: Vec::new(),
+            rert_undecoded: Some(RertUndecoded {
+                decoder,
+                decoded: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// ReRT-Mux: true while nothing has asked for the rectangles or the WKB readers of an array
+    /// made by [`EvaluatedGeometryArray::rert_new_undecoded`].
+    pub fn rert_is_undecoded(&self) -> bool {
+        self.rert_undecoded
+            .as_ref()
+            .is_some_and(|u| u.decoded.get().is_none())
+    }
+
+    /// ReRT-Mux: the decoded twin of an undecoded array, computed on first use.
+    fn rert_decoded(&self) -> Option<&EvaluatedGeometryArray> {
+        let undecoded = self.rert_undecoded.as_ref()?;
+        Some(undecoded.decoded.get_or_init(|| {
+            Box::new(
+                undecoded
+                    .decoder
+                    .try_new_evaluated_array(Arc::clone(&self.geometry_array), &self.sedona_type, None)
+                    .expect("ReRT-Mux: decoding the geometries of an undecoded array failed"),
+            )
+        }))
+    }
+
     /// Create a new EvaluatedGeometryArray and compute item bounds
     pub fn try_new(geometry_array: ArrayRef, sedona_type: &SedonaType) -> Result<Self> {
         let num_rows = geometry_array.len();
@@ -214,6 +269,7 @@ impl EvaluatedGeometryArray {
             rects: rect_vec,
             distance: None,
             wkbs,
+            rert_undecoded: None, // ReRT-Mux
         })
     }
 
@@ -250,6 +306,7 @@ impl EvaluatedGeometryArray {
             rects: rect_vec,
             distance: None,
             wkbs,
+            rert_undecoded: None, // ReRT-Mux
         })
     }
 
@@ -283,10 +340,10 @@ impl EvaluatedGeometryArray {
             .collect();
         let geometry_array = arrow_concat(&value_refs)?;
 
-        let total_len: usize = geom_arrays.iter().map(|g| g.rects.len()).sum();
+        let total_len: usize = geom_arrays.iter().map(|g| g.rects().len()).sum(); // ReRT-Mux: rects()
         let mut rects = Vec::with_capacity(total_len);
         for geom in geom_arrays {
-            rects.extend(geom.rects.iter().cloned());
+            rects.extend(geom.rects().iter().cloned()); // ReRT-Mux: rects()
         }
 
         let mut out = Self::try_new_with_rects(geometry_array, rects, sedona_type)?;
@@ -410,7 +467,7 @@ impl EvaluatedGeometryArray {
         // Gather rects by index — no recomputation.
         let rects: Vec<Bounds2D> = indices
             .iter()
-            .map(|&(batch_idx, row_idx)| geom_arrays[batch_idx].rects[row_idx].clone())
+            .map(|&(batch_idx, row_idx)| geom_arrays[batch_idx].rects()[row_idx].clone()) // ReRT-Mux: rects()
             .collect();
 
         let mut out = Self::try_new_with_rects(geometry_array, rects, sedona_type)?;
@@ -441,6 +498,10 @@ impl EvaluatedGeometryArray {
 
     /// Bounding rectangles of each element in geometry_array
     pub fn rects(&self) -> &[Bounds2D] {
+        // ReRT-Mux
+        if let Some(decoded) = self.rert_decoded() {
+            return decoded.rects();
+        }
         &self.rects
     }
 
@@ -463,16 +524,28 @@ impl EvaluatedGeometryArray {
         // because the WKBs reference buffers inside `geometry_array`, which is guaranteed to be valid
         // for the lifetime of the GeometryBatchResult. We shorten the lifetime of the WKBs from 'static
         // to '_, so that the caller can use the WKBs without worrying about the lifetime.
+        // ReRT-Mux
+        if let Some(decoded) = self.rert_decoded() {
+            return decoded.wkbs();
+        }
         &self.wkbs
     }
 
     /// Get a single WKB
     pub fn wkb(&self, idx: usize) -> Option<&Wkb<'_>> {
+        // ReRT-Mux
+        if let Some(decoded) = self.rert_decoded() {
+            return decoded.wkb(idx);
+        }
         self.wkbs[idx].as_ref()
     }
 
     /// Get a single rectangle
     pub fn rect(&self, idx: usize) -> &Bounds2D {
+        // ReRT-Mux
+        if let Some(decoded) = self.rert_decoded() {
+            return decoded.rect(idx);
+        }
         &self.rects[idx]
     }
 

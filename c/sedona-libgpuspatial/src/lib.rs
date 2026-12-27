@@ -137,6 +137,15 @@ mod sys {
             let raw_ptr = rects.as_ptr() as *const f32;
             self.inner.probe(raw_ptr, rects.len() as u32)
         }
+
+        /// ReRT-Mux: probes with points given as their WKB, decoded on the GPU. Each run is a slice of
+        /// consecutive 21-byte point WKBs. `Ok(None)`, with nothing probed, if some WKB is not a
+        /// little-endian 2D point.
+        pub fn rert_probe_point_wkb(&self, runs: &[&[u8]]) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+            let pointers: Vec<*const u8> = runs.iter().map(|run| run.as_ptr()).collect();
+            let points: Vec<u32> = runs.iter().map(|run| (run.len() / 21) as u32).collect();
+            self.inner.rert_probe_point_wkb(&pointers, &points)
+        }
     }
 
     /// A GPU-accelerated spatial refiner that can perform various spatial relation tests (e.g., Intersects, Contains) between two sets of geometries.
@@ -220,6 +229,9 @@ mod sys {
             Err(GpuSpatialError::GpuNotAvailable)
         }
         pub fn probe(&self, _r: &[[f32; 4]]) -> Result<(Vec<u32>, Vec<u32>)> {
+            Err(GpuSpatialError::GpuNotAvailable)
+        }
+        pub fn rert_probe_point_wkb(&self, _runs: &[&[u8]]) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
             Err(GpuSpatialError::GpuNotAvailable)
         }
     }

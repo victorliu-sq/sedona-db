@@ -216,6 +216,23 @@ struct SedonaSpatialRefiner {
 int GpuSpatialRefinerCreate(struct SedonaSpatialRefiner* refiner,
                             const struct GpuSpatialRefinerConfig* config);
 
+/** ReRT-Mux: probe with query points given as their WKB, decoded on the device
+ *  (gpu.rert_gpu_decode_point_wkb, see index/rert_point_wkb.cuh). `runs` are the
+ *  addresses of runs of consecutive 21-byte point WKBs, `run_points` the number of
+ *  points in each. The probe index of a pair counts the points in the order of the runs.
+ *  @return 0 on success, ENOTSUP with nothing probed if some WKB is not a little-endian
+ *  2D point (the caller then calls probe), another value on error (see
+ *  context_get_last_error)
+ */
+int GpuSpatialRertProbePointWkb(struct SedonaFloatIndex2D* self,
+                                struct SedonaSpatialIndexContext* context,
+                                const uint8_t* const* runs, const uint32_t* run_points,
+                                uint32_t n_runs,
+                                int (*callback)(const uint32_t* build_indices,
+                                                const uint32_t* probe_indices,
+                                                uint32_t length, void* user_data),
+                                void* user_data);
+
 /** ReRT-Mux: whether refiners created from now on keep the refinement BVH of their build side
  *  between calls (gpu.rert_cache_index_reuse_refine_bvh, see relate/rert_refine_bvh.hpp)
  */

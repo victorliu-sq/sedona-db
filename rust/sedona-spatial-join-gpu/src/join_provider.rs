@@ -85,10 +85,17 @@ impl SpatialJoinProvider for GpuSpatialJoinProvider {
 
     fn evaluated_array_factory(&self) -> Arc<dyn EvaluatedGeometryArrayFactory> {
         // ReRT-Mux: with gpu.rert_cache_index_reuse_bb, the same factory behind a cache of its boxes
-        if self.gpu_options.rert_cache_index_reuse_bb {
-            return Arc::new(crate::rert_cache_index::RertCachingGeometryArrayFactory);
+        let factory: Arc<dyn EvaluatedGeometryArrayFactory> =
+            if self.gpu_options.rert_cache_index_reuse_bb {
+                Arc::new(crate::rert_cache_index::RertCachingGeometryArrayFactory)
+            } else {
+                Arc::new(DefaultGeometryArrayFactory)
+            };
+        // ReRT-Mux: with gpu.rert_gpu_decode_point_wkb, arrays of points are left undecoded
+        if self.gpu_options.rert_gpu_decode_point_wkb {
+            return Arc::new(crate::rert_gpu_decode_point_wkb::RertUndecodedPointsFactory::new(factory));
         }
-        Arc::new(DefaultGeometryArrayFactory)
+        factory
     }
 
     // ReRT-Mux: with gpu.rert_cache_index_skip_copy, the build side stays in the buffers it arrives in

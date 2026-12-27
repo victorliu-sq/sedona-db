@@ -1,0 +1,160 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! ReRT-Mux: the points of the probe side decoded on the GPU instead of on the CPU.  Everything this file
+//! does is behind `gpu.rert_gpu_decode_point_wkb`, off by default (options.rs).
+//!
+//! The join evaluates every batch of both sides into its geometries plus, per geometry, a bounding box and
+//! a WKB reader, all computed on the CPU by walking the WKB.  For the probe side of a GPU join the boxes
+//! are only what the filter is probed with, and the readers are not used at all.  A 2D point, though, is
+//! always the same 21 bytes of WKB with the coordinates at fixed offsets, so the device can read them
+//! itself.  With the option on:
+//!
+//! * [`RertUndecodedPointsFactory`] leaves an array that looks like points undecoded
+//!   (`EvaluatedGeometryArray::rert_new_undecoded`): nothing is computed from it until something asks.
+//! * [`probe`] hands the WKB of such an array to the device as it is (`rert_probe_point_wkb`).
+//!
+//! Whatever else asks for the boxes or the readers of an undecoded array (the build side, a spill, a
+//! partitioned probe) gets them from the original factory on first use, and so does this file when the
+//! device refuses the bytes.  The refinement is unchanged: it parses the points of the candidate pairs
+//! on the CPU, as before.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, BinaryViewArray};
+use datafusion::logical_expr::ColumnarValue;
+use datafusion_common::{DataFusionError, Result};
+use sedona_libgpuspatial::GpuSpatialIndex;
+use sedona_schema::datatypes::SedonaType;
+use sedona_spatial_join::operand_evaluator::{
+    EvaluatedGeometryArray, EvaluatedGeometryArrayFactory,
+};
+
+use crate::rert_cache_index::view_parts;
+
+/// The length of the WKB of a 2D point.
+const POINT_WKB_BYTES: u32 = 21;
+/// A batch whose points lie in more runs of consecutive bytes than this is decoded on the CPU.
+const MOST_RUNS: usize = 1024;
+
+/// The factory given at construction, except that an array that looks like points is left undecoded.
+#[derive(Debug)]
+pub(crate) struct RertUndecodedPointsFactory {
+    decoder: Arc<dyn EvaluatedGeometryArrayFactory>,
+}
+
+impl RertUndecodedPointsFactory {
+    pub(crate) fn new(decoder: Arc<dyn EvaluatedGeometryArrayFactory>) -> Self {
+        Self { decoder }
+    }
+}
+
+impl EvaluatedGeometryArrayFactory for RertUndecodedPointsFactory {
+    fn try_new_evaluated_array(
+        &self,
+        geometry_array: ArrayRef,
+        sedona_type: &SedonaType,
+        distance_columnar_value: Option<&ColumnarValue>,
+    ) -> Result<EvaluatedGeometryArray> {
+        // A cheap look only: the first and the last row. `probe` checks every row.
+        let looks_like_points = distance_columnar_value.is_none()
+            && geometry_array
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .is_some_and(|views| {
+                    let rows = views.len();
+                    rows > 0
+                        && views.null_count() == 0
+                        && views.views()[0] as u32 == POINT_WKB_BYTES
+                        && views.views()[rows - 1] as u32 == POINT_WKB_BYTES
+                });
+        if !looks_like_points {
+            return self.decoder.try_new_evaluated_array(
+                geometry_array,
+                sedona_type,
+                distance_columnar_value,
+            );
+        }
+        Ok(EvaluatedGeometryArray::rert_new_undecoded(
+            geometry_array,
+            sedona_type,
+            Arc::clone(&self.decoder),
+        ))
+    }
+}
+
+/// The rows `range` of `array` as runs of consecutive 21-byte WKBs, in row order; `None` if some row is
+/// not 21 bytes long or the rows lie in more than [`MOST_RUNS`] runs.
+fn point_runs(array: &BinaryViewArray, range: Range<usize>) -> Option<Vec<&[u8]>> {
+    let buffers = array.data_buffers();
+    let step = POINT_WKB_BYTES as usize;
+    // (buffer index, offset of the run's first byte, bytes in the run)
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for view in &array.views()[range] {
+        let (buffer_index, offset, len) = view_parts(*view);
+        if len != POINT_WKB_BYTES {
+            return None;
+        }
+        let offset = offset as usize;
+        match runs.last_mut() {
+            Some(run) if run.0 == buffer_index && run.1 + run.2 == offset => run.2 += step,
+            _ => {
+                if runs.len() == MOST_RUNS {
+                    return None;
+                }
+                runs.push((buffer_index, offset, step));
+            }
+        }
+    }
+    runs.into_iter()
+        .map(|(buffer_index, offset, bytes)| {
+            buffers
+                .get(buffer_index)
+                .and_then(|buffer| buffer.as_slice().get(offset..offset + bytes))
+        })
+        .collect()
+}
+
+/// Probes `index` with the rows `range` of `geom_array` without decoding them on the CPU.  `None`, with
+/// nothing probed, if this is not an undecoded array of 2D points (the caller then probes with the boxes);
+/// otherwise the candidate pairs, the probe index of a pair counted from the start of `range`.
+pub(crate) fn probe(
+    index: &GpuSpatialIndex,
+    geom_array: &EvaluatedGeometryArray,
+    range: Range<usize>,
+) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+    if !geom_array.rert_is_undecoded() {
+        return Ok(None);
+    }
+    let Some(views) = geom_array
+        .geometry_array()
+        .as_any()
+        .downcast_ref::<BinaryViewArray>()
+    else {
+        return Ok(None);
+    };
+    if views.null_count() != 0 {
+        return Ok(None);
+    }
+    let Some(runs) = point_runs(views, range) else {
+        return Ok(None);
+    };
+    index
+        .rert_probe_point_wkb(&runs)
+        .map_err(|e| DataFusionError::Execution(format!("GPU spatial query failed: {:?}", e)))
+}

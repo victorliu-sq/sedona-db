@@ -61,6 +61,17 @@ class SpatialIndex {
                      std::vector<uint32_t>* stream_indices) {
     throw std::runtime_error("Not implemented");
   }
+
+  /**
+   * ReRT-Mux: Probe with query points given as their WKB (index/rert_point_wkb.cuh).
+   * @return false, with nothing probed, if the index cannot take them this way or some
+   * WKB is not a little-endian 2D point; the caller then calls Probe.
+   */
+  virtual bool RertProbePointWkb(const uint8_t* const* runs, const uint32_t* run_points,
+                                 uint32_t n_runs, std::vector<uint32_t>* build_indices,
+                                 std::vector<uint32_t>* stream_indices) {
+    return false;
+  }
 };
 
 }  // namespace gpuspatial

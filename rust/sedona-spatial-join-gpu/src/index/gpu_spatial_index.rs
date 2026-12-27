@@ -179,24 +179,33 @@ impl SpatialIndex for GPUSpatialIndex {
         }
         let index = &self.index.as_ref();
 
-        let empty_rect = [f32::NAN, f32::NAN, f32::NAN, f32::NAN];
-        let rects: Vec<_> = range
-            .clone()
-            .map(|row_idx| {
-                let bounds = &evaluated_batch.geom_array.rects()[row_idx];
-                if bounds.is_empty() {
-                    empty_rect
-                } else {
-                    let (x, y) = bounds.clone().into_inner();
-                    [x.0, y.0, x.1, y.1]
-                }
-            })
-            .collect();
+        // ReRT-Mux: an undecoded batch of points is probed with its WKB (gpu.rert_gpu_decode_point_wkb)
+        let rert_pairs = crate::rert_gpu_decode_point_wkb::probe(
+            index,
+            &evaluated_batch.geom_array,
+            range.clone(),
+        )?;
+        let (mut gpu_build_indices, mut gpu_probe_indices) = if let Some(pairs) = rert_pairs {
+            pairs
+        } else {
+            let empty_rect = [f32::NAN, f32::NAN, f32::NAN, f32::NAN];
+            let rects: Vec<_> = range
+                .clone()
+                .map(|row_idx| {
+                    let bounds = &evaluated_batch.geom_array.rects()[row_idx];
+                    if bounds.is_empty() {
+                        empty_rect
+                    } else {
+                        let (x, y) = bounds.clone().into_inner();
+                        [x.0, y.0, x.1, y.1]
+                    }
+                })
+                .collect();
 
-        let (mut gpu_build_indices, mut gpu_probe_indices) =
             index.probe(rects.as_ref()).map_err(|e| {
                 DataFusionError::Execution(format!("GPU spatial query failed: {:?}", e))
-            })?;
+            })?
+        };
 
         assert_eq!(gpu_build_indices.len(), gpu_probe_indices.len());
 

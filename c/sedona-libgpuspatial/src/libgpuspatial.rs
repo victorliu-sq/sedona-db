@@ -306,6 +306,63 @@ impl FloatIndex2D {
 
         Ok(state.results)
     }
+
+    /// ReRT-Mux: `probe` with the query points given as their WKB (`GpuSpatialRertProbePointWkb`):
+    /// `runs` are the addresses of runs of consecutive 21-byte point WKBs, `run_points` the number
+    /// of points in each. `Ok(None)`, with nothing probed, if the device refuses them (some WKB is
+    /// not a little-endian 2D point): the caller then calls `probe`.
+    pub fn rert_probe_point_wkb(
+        &self,
+        runs: &[*const u8],
+        run_points: &[u32],
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, GpuSpatialError> {
+        const ENOTSUP: i32 = 95; // Linux, the only platform libgpuspatial is built for
+        let create_context_fn = self.inner.index.create_context;
+        let destroy_context_fn = self.inner.index.destroy_context;
+        let context_err_fn = self.inner.index.context_get_last_error;
+        let index_ptr = &self.inner.index as *const _ as *mut SedonaFloatIndex2D;
+
+        let mut ctx = SedonaSpatialIndexContext {
+            private_data: std::ptr::null_mut(),
+        };
+        let mut state = ProbeState {
+            results: (Vec::new(), Vec::new()),
+            error: None,
+        };
+
+        unsafe {
+            if let Some(create_ctx) = create_context_fn {
+                create_ctx(&mut ctx);
+            }
+            let status = GpuSpatialRertProbePointWkb(
+                index_ptr,
+                &mut ctx,
+                runs.as_ptr(),
+                run_points.as_ptr(),
+                runs.len() as u32,
+                Some(probe_callback_wrapper),
+                &mut state as *mut _ as *mut c_void,
+            );
+            let outcome = if status == 0 {
+                Ok(true)
+            } else if let Some(callback_error) = state.error.take() {
+                Err(callback_error)
+            } else if status == ENOTSUP {
+                Ok(false)
+            } else {
+                Err(GpuSpatialError::Probe(match context_err_fn {
+                    Some(get_ctx_err) => CStr::from_ptr(get_ctx_err(&mut ctx))
+                        .to_string_lossy()
+                        .into_owned(),
+                    None => "Unknown context error during probe".to_string(),
+                }))
+            };
+            if let Some(destroy_ctx) = destroy_context_fn {
+                destroy_ctx(&mut ctx);
+            }
+            Ok(outcome?.then_some(state.results))
+        }
+    }
 }
 
 /// Internal wrapper that manages the lifecycle of the C `SedonaSpatialRefiner` struct.

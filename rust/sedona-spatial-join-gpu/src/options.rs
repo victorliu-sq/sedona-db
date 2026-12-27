@@ -56,6 +56,10 @@ extensions_options! {
         /// ReRT-Mux: build the BVH that the refinement traces once, over all the build side's polygons, instead of
         /// once per refinement call over the polygons of its candidates (libgpuspatial relate/rert_refine_bvh.hpp)
         pub rert_cache_index_reuse_refine_bvh: bool, default = false
+
+        /// ReRT-Mux: when a probe batch holds only 2D points, do not decode them on the CPU: their WKB goes to
+        /// the GPU as it is and the device reads the coordinates (rert_gpu_decode_point_wkb.rs)
+        pub rert_gpu_decode_point_wkb: bool, default = false
     }
 }
 

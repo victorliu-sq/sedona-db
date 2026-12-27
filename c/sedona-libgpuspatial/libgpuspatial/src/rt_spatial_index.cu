@@ -16,6 +16,7 @@
 // specific language governing permissions and limitations
 // under the License.
 #include "gpuspatial/index/rt_spatial_index.cuh"
+#include "gpuspatial/index/rert_point_wkb.cuh"  // ReRT-Mux
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
 #include "gpuspatial/rt/launch_parameters.cuh"
@@ -359,6 +360,31 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
 #endif
 }
 
+// ReRT-Mux: the query points RertProbePointWkb decoded on the device, for the Probe it
+// calls on the same thread (a rmm::device_uvector<point_t>*); null in every other Probe
+static thread_local void* rert_probe_points = nullptr;
+
+template <typename SCALAR_T, int N_DIM>
+bool RTSpatialIndex<SCALAR_T, N_DIM>::RertProbePointWkb(
+    const uint8_t* const* runs, const uint32_t* run_points, uint32_t n_runs,
+    std::vector<uint32_t>* build_indices, std::vector<uint32_t>* probe_indices) {
+  auto stream = stream_pool_->get_stream();
+  rmm::device_uvector<point_t> points{0, stream};
+  {
+    Instrument::Range rert_range("rert:decode_point_wkb");
+    RertMemoryLedgerScope rert_ledger("index.decode_point_wkb", n_runs);
+    if (!RertDecodePointWkb<SCALAR_T, N_DIM>(stream, runs, run_points, n_runs, points)) {
+      return false;
+    }
+  }
+  struct Handoff {
+    explicit Handoff(void* p) { rert_probe_points = p; }
+    ~Handoff() { rert_probe_points = nullptr; }
+  } handoff(&points);
+  Probe(nullptr, points.size(), build_indices, probe_indices);
+  return true;
+}
+
 template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects,
                                             std::vector<uint32_t>* build_indices,
@@ -376,10 +402,12 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
 #endif
   SpatialIndexContext ctx;
   auto stream = stream_pool_->get_stream();
-  rmm::device_uvector<box_t> d_rects(n_rects, stream);
+  // ReRT-Mux: query points already on the device (RertProbePointWkb): no rectangles
+  auto* rert_points = static_cast<rmm::device_uvector<point_t>*>(rert_probe_points);
+  rmm::device_uvector<box_t> d_rects(rert_points != nullptr ? 0 : n_rects, stream);
   rmm::device_uvector<point_t> d_points{0, stream};
 
-  CUDA_CHECK(cudaMemcpyAsync(d_rects.data(), rects, sizeof(box_t) * n_rects,
+  CUDA_CHECK(cudaMemcpyAsync(d_rects.data(), rects, sizeof(box_t) * d_rects.size(),
                              cudaMemcpyHostToDevice, stream.get()));
 
   bool probe_points =
@@ -399,6 +427,9 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
         [] __device__(const box_t& box) -> point_t { return box.get_min(); });
     d_rects.resize(0, stream);
     d_rects.shrink_to_fit(stream);
+    if (rert_points != nullptr) {  // ReRT-Mux
+      d_points = std::move(*rert_points);
+    }
   } else {
     // Build a BVH over the MBRs of the stream geometries
     rmm::device_uvector<OptixAabb> aabbs(n_rects, stream);

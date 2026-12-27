@@ -77,6 +77,11 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
   void Probe(const box_t* rects, uint32_t n_rects, std::vector<uint32_t>* build_indices,
              std::vector<uint32_t>* probe_indices) override;
 
+  // ReRT-Mux
+  bool RertProbePointWkb(const uint8_t* const* runs, const uint32_t* run_points,
+                         uint32_t n_runs, std::vector<uint32_t>* build_indices,
+                         std::vector<uint32_t>* probe_indices) override;
+
  private:
   RTSpatialIndexConfig config_;
   std::unique_ptr<rmm::cuda_stream_pool> stream_pool_;
