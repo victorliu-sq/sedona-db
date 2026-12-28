@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 #include "gpuspatial/relate/relate_engine.cuh"
+#include "gpuspatial/relate/rert_split_refine_rays.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/array_view.hpp"
 #include "gpuspatial/utils/helpers.cuh"
 #include "gpuspatial/utils/launcher.hpp"
@@ -361,6 +362,8 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
   num_parts.resize(0, stream);
   num_parts.shrink_to_fit(stream);
 
+  // ReRT-Mux: RERT_SPLIT_REFINE_RAYS=2 puts all polygons of a multi-polygon on one z-plane
+  const bool rert_one_plane = RertSplitRefineRays() == 2;
   // Fill AABBs
   thrust::transform(rmm::exec_policy_nosync(stream),
                     thrust::make_counting_iterator<uint32_t>(0),
@@ -399,6 +402,7 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
                       aabb.maxY = next_float_from_double(aabb.maxY, 1, 2);
 
                       aabb.minZ = aabb.maxZ = p_part_begins[seq_id] + part_id;
+                      if (rert_one_plane) aabb.minZ = aabb.maxZ = p_part_begins[seq_id];  // ReRT-Mux
                       return aabb;
                     });
   assert(rt_engine_ != nullptr);

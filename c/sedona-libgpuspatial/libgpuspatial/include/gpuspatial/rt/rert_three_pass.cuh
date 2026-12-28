@@ -28,6 +28,10 @@ struct RertThreePassHeader {
   unsigned int* candidate_count = nullptr;
   unsigned long long* candidates = nullptr;
   unsigned long long candidate_capacity = 0;
+  // RERT_SPLIT_REFINE_RAYS (relate/rert_split_refine_rays.hpp): the mode, and for mode 1 the bounding box of
+  // every polygon (min x, min y, max x, max y), indexed as the polygons' z-planes are
+  unsigned long long rays = 0;
+  const double* part_boxes = nullptr;
 };
 
 }  // namespace detail

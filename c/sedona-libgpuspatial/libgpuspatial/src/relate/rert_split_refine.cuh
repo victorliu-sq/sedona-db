@@ -17,6 +17,7 @@
 #pragma once
 #include "gpuspatial/geom/ray_crossing_counter.hpp"
 #include "gpuspatial/relate/relate.hpp"
+#include "gpuspatial/relate/rert_split_refine_rays.hpp"
 #include "gpuspatial/rt/launch_parameters.cuh"
 #include "gpuspatial/rt/rt_engine.hpp"
 #include "gpuspatial/utils/array_view.hpp"
@@ -82,6 +83,42 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
   auto ms = [](auto a, auto b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
+  auto t00 = now();
+  // RERT_SPLIT_REFINE_RAYS=1: the bounding box of every polygon's exterior ring, where its z-plane is
+  rmm::device_uvector<double> part_boxes(0, stream);
+  params.rert.rays = RertSplitRefineRays();
+  if (RertSplitRefineRays() == 1) {
+    const size_t n_uniq = params.uniq_multi_polygon_ids.size();
+    INDEX_T n_parts = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&n_parts, params.uniq_part_begins.data() + n_uniq, sizeof(INDEX_T),
+                               cudaMemcpyDeviceToHost, stream.value()));
+    CUDA_CHECK(cudaStreamSynchronize(stream.value()));
+    part_boxes.resize(4 * static_cast<size_t>(n_parts), stream);
+    auto* d_boxes = part_boxes.data();
+    auto uniq_ids = params.uniq_multi_polygon_ids;
+    auto part_begins = params.uniq_part_begins;
+    auto mps = params.multi_polygons;
+    thrust::for_each(rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
+                     thrust::make_counting_iterator<uint32_t>(n_uniq), [=] __device__(uint32_t u) {
+                       const auto& mp = mps[uniq_ids[u]];
+                       for (uint32_t part = 0; part < mp.num_polygons(); part++) {
+                         double* box = d_boxes + 4ull * (part_begins[u] + part);
+                         box[0] = box[1] = 1e300;
+                         box[2] = box[3] = -1e300;
+                         const auto& polygon = mp.get_polygon(part);
+                         if (polygon.num_rings() == 0) continue;
+                         const auto& ring = polygon.get_ring(0);
+                         for (size_t v = 0; v < ring.num_points(); v++) {
+                           const auto& q = ring.get_point(v);
+                           box[0] = fmin(box[0], (double)q.x());
+                           box[1] = fmin(box[1], (double)q.y());
+                           box[2] = fmax(box[2], (double)q.x());
+                           box[3] = fmax(box[3], (double)q.y());
+                         }
+                       }
+                     });
+    params.rert.part_boxes = part_boxes.data();
+  }
   auto t0 = now();
 
   // 1. collect.  The count of the first launch is exact, so a buffer that was too small is made to fit once.
@@ -259,9 +296,9 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
   auto t3 = now();
   if (mode >= 2) {
     std::fprintf(stderr,
-                 "rert_split_refine: pairs %zu, candidates %u, rings %u, collect %.2f ms, "
+                 "rert_split_refine: pairs %zu, candidates %u, rings %u, boxes %.2f ms, collect %.2f ms, "
                  "count %.2f ms, resolve %.2f ms\n",
-                 n, n_candidates, n_rings, ms(t0, t1), ms(t1, t2), ms(t2, t3));
+                 n, n_candidates, n_rings, ms(t00, t0), ms(t0, t1), ms(t1, t2), ms(t2, t3));
   }
   return true;
 }
