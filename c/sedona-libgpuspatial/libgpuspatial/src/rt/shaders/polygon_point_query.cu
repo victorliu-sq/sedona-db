@@ -31,6 +31,7 @@ extern "C" __constant__ gpuspatial::detail::LaunchParamsPolygonPointQuery<
     params;
 
 extern "C" __global__ void __intersection__gpuspatial() {
+  if (RERT_PASS_DISABLED(params)) return;  // ReRT-Mux: three-pass measurement
   using namespace gpuspatial;
   auto aabb_id = optixGetPrimitiveIndex();
   auto query_idx = optixGetPayload_0();
@@ -127,7 +128,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
       origin.y = p.y();
       origin.z = polygon_idx;
       // test exterior
-      optixTrace(params.handle, origin, dir, tmin, tmax, 0, OptixVisibilityMask(255),
+      optixTrace(RERT_TRACE_HANDLE(params), origin, dir, tmin, tmax, 0, OptixVisibilityMask(255),
                  OPTIX_RAY_FLAG_NONE,             // OPTIX_RAY_FLAG_NONE,
                  SURFACE_RAY_TYPE,                // SBT offset
                  RAY_TYPE_COUNT,                  // SBT stride
@@ -148,7 +149,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
         // test interior
         for (ring = 1; ring < polygon.num_rings(); ring++) {
           locator.Init();
-          optixTrace(params.handle, origin, dir, tmin, tmax, 0, OptixVisibilityMask(255),
+          optixTrace(RERT_TRACE_HANDLE(params), origin, dir, tmin, tmax, 0, OptixVisibilityMask(255),
                      OPTIX_RAY_FLAG_NONE,             // OPTIX_RAY_FLAG_NONE,
                      SURFACE_RAY_TYPE,                // SBT offset
                      RAY_TYPE_COUNT,                  // SBT stride
@@ -221,6 +222,6 @@ extern "C" __global__ void __raygen__gpuspatial() {
       assert(false);
     }
 
-    params.IMs[i] = IM;
+    if (!RERT_PASS_DISABLED(params)) params.IMs[i] = IM;  // ReRT-Mux
   }
 }

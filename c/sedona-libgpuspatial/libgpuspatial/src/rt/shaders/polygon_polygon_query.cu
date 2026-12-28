@@ -30,6 +30,7 @@ extern "C" __constant__ gpuspatial::detail::LaunchParamsPolygonPolygonQuery<
     params;
 
 extern "C" __global__ void __intersection__gpuspatial() {
+  if (RERT_PASS_DISABLED(params)) return;  // ReRT-Mux: three-pass measurement
   gpuspatial::detail::RelateIntersectionShader(params);
 }
 
@@ -92,7 +93,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
     uint32_t p2 = 0u;
     uint32_t p3 = 0u;
 
-    optixTrace(params.handle, origin, dir, tmin, tmax, 0.0f, kAllVisibleMask,
+    optixTrace(RERT_TRACE_HANDLE(params), origin, dir, tmin, tmax, 0.0f, kAllVisibleMask,
                OPTIX_RAY_FLAG_NONE, SURFACE_RAY_TYPE, RAY_TYPE_COUNT, SURFACE_RAY_TYPE,
                p0, p1, p2, p3, px_hi, px_lo, py_hi, py_lo);
 
@@ -108,7 +109,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
       p1 = bvh_poly_idx;
       p2 = 0u;
       p3 = 0u;
-      optixTrace(params.handle, origin, dir, tmin, tmax, 0.0f, kAllVisibleMask,
+      optixTrace(RERT_TRACE_HANDLE(params), origin, dir, tmin, tmax, 0.0f, kAllVisibleMask,
                  OPTIX_RAY_FLAG_NONE, SURFACE_RAY_TYPE, RAY_TYPE_COUNT, SURFACE_RAY_TYPE,
                  p0, p1, p2, p3, px_hi, px_lo, py_hi, py_lo);
       RayCrossingCounter hole_locator(detail::UnpackPIPCrossingCount(p3),
@@ -135,7 +136,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
     detail::PackDouble(t_next, next_hi, next_lo);
     detail::PackDouble(t_collinear_end, col_hi, col_lo);
 
-    optixTrace(params.handle, origin, dir, tmin, tmax, 0.0f, kAllVisibleMask,
+    optixTrace(RERT_TRACE_HANDLE(params), origin, dir, tmin, tmax, 0.0f, kAllVisibleMask,
                OPTIX_RAY_FLAG_NONE, SURFACE_RAY_TYPE, RAY_TYPE_COUNT, SURFACE_RAY_TYPE,
                p0, p1, cur_hi, cur_lo, next_hi, next_lo, col_hi, col_lo);
 
@@ -164,7 +165,8 @@ extern "C" __global__ void __raygen__gpuspatial() {
                                evaluate_segment);
 
   if (local_im != 0) {
-    atomicOr(&params.IMs[pair_idx],
+    detail::RertAtomicOr(params, &params.IMs[pair_idx],  // ReRT-Mux
+            
              params.transpose ? IntersectionMatrix::Transpose(local_im) : local_im);
   }
 

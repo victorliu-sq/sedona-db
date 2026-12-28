@@ -28,6 +28,7 @@ extern "C" __constant__
         params;
 
 extern "C" __global__ void __intersection__gpuspatial() {
+  if (RERT_PASS_DISABLED(params)) return;  // ReRT-Mux: three-pass measurement
   auto aabb_id = optixGetPrimitiveIndex();
   auto point_id = optixGetPayload_0();
   const auto& point = params.points[point_id];
@@ -63,7 +64,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
     }
     float3 dir = {0, 0, 1};
 
-    optixTrace(params.handle, origin, dir, tmin, tmax, 0, OptixVisibilityMask(255),
+    optixTrace(RERT_TRACE_HANDLE(params), origin, dir, tmin, tmax, 0, OptixVisibilityMask(255),
                OPTIX_RAY_FLAG_NONE,  // OPTIX_RAY_FLAG_NONE,
                SURFACE_RAY_TYPE,     // SBT offset
                RAY_TYPE_COUNT,       // SBT stride

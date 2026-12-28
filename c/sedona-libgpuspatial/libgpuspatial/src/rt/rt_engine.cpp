@@ -19,6 +19,7 @@
 #include "gpuspatial/utils/exception.hpp"
 #include "gpuspatial/utils/logger.hpp"
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_three_pass.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
 
 #include "rt/shaders/shader_config.hpp"
@@ -220,6 +221,15 @@ void RTEngine::Render(cudaStream_t cuda_stream, const std::string& id, dim3 dim,
   // ReRT-Mux: the profiler does not name OptiX calls; the kernels started inside this range are the launch
   // (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:optix_launch");
+  // ReRT-Mux: three-pass measurement, only with RERT_THREE_PASS=<csv>
+  if (rert::ThreePass::Enabled()) {
+    rert::ThreePass::Run(*this, cuda_stream, id, dim, params, [&]() {
+      OPTIX_CHECK(optixLaunch(resources_.at(id).pipeline, cuda_stream,
+                              reinterpret_cast<CUdeviceptr>(params.data()), params.size(),
+                              &resources_.at(id).sbt, dim.x, dim.y, dim.z));
+    });
+    return;
+  }
   OPTIX_CHECK(optixLaunch(resources_.at(id).pipeline, cuda_stream,
                           reinterpret_cast<CUdeviceptr>(params.data()), params.size(),
                           &resources_.at(id).sbt, dim.x, dim.y, dim.z));

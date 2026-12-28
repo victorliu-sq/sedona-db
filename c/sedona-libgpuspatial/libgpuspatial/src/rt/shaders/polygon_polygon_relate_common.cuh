@@ -80,7 +80,7 @@ DEV_INLINE bool HandleEmptyGeometries(const PARAMS_T& params, uint32_t pair_idx,
       if (!bvh_empty) {
         im |= IntersectionMatrix::EXTER_INTER_2D | IntersectionMatrix::EXTER_BOUND_1D;
       }
-      atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
+      RertAtomicOr(params, const_cast<int*>(&params.IMs[pair_idx]),  // ReRT-Mux
                params.transpose ? IntersectionMatrix::Transpose(im) : im);
     }
     return true;
@@ -102,14 +102,14 @@ DEV_INLINE bool HandleDisjointMBRs(const PARAMS_T& params, uint32_t pair_idx,
       int im = IntersectionMatrix::INTER_EXTER_2D | IntersectionMatrix::BOUND_EXTER_1D |
                IntersectionMatrix::EXTER_INTER_2D | IntersectionMatrix::EXTER_BOUND_1D |
                IntersectionMatrix::EXTER_EXTER_2D;
-      atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
+      RertAtomicOr(params, const_cast<int*>(&params.IMs[pair_idx]),  // ReRT-Mux
                params.transpose ? IntersectionMatrix::Transpose(im) : im);
     }
     return true;
   }
   if (thread_idx == 0) {
     int base_im = IntersectionMatrix::EXTER_EXTER_2D;
-    atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
+    RertAtomicOr(params, const_cast<int*>(&params.IMs[pair_idx]),  // ReRT-Mux
              params.transpose ? IntersectionMatrix::Transpose(base_im) : base_im);
   }
   return false;
@@ -430,7 +430,7 @@ DEV_INLINE void EvaluateSegmentAndAccumulate(const POINT_T& v1, const POINT_T& v
     local_im |= seg_im;
     if (seg_im &
         (IntersectionMatrix::BOUND_INTER_1D | IntersectionMatrix::BOUND_BOUND_1D)) {
-      atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
+      RertAtomicOr(params, const_cast<int*>(&params.IMs[pair_idx]),  // ReRT-Mux
                params.transpose ? IntersectionMatrix::Transpose(seg_im) : seg_im);
     }
   }
@@ -489,6 +489,7 @@ template <typename PARAMS_T, typename LOCATE_PT_FN>
 DEV_INLINE void FinalizePolygonRelate(const PARAMS_T& params, uint32_t pair_idx,
                                       uint32_t probe_idx, uint32_t num_threads,
                                       LOCATE_PT_FN&& locate_point_fn) {
+  if (RERT_PASS_DISABLED(params)) return;  // ReRT-Mux: three-pass measurement
   using point_t = ShaderPointType;
   uint32_t finished =
       atomicAdd(const_cast<uint32_t*>(&params.finished_count[pair_idx]), 1);
@@ -518,7 +519,7 @@ DEV_INLINE void FinalizePolygonRelate(const PARAMS_T& params, uint32_t pair_idx,
             int_im =
                 IntersectionMatrix::INTER_INTER_2D | IntersectionMatrix::INTER_EXTER_2D;
           }
-          atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
+          RertAtomicOr(params, const_cast<int*>(&params.IMs[pair_idx]),  // ReRT-Mux
                    params.transpose ? IntersectionMatrix::Transpose(int_im) : int_im);
         }
       }
@@ -559,7 +560,7 @@ DEV_INLINE void FinalizePolygonRelate(const PARAMS_T& params, uint32_t pair_idx,
           int_im |= IntersectionMatrix::INTER_EXTER_2D;
         }
         if (int_im != 0) {
-          atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
+          RertAtomicOr(params, const_cast<int*>(&params.IMs[pair_idx]),  // ReRT-Mux
                    params.transpose ? IntersectionMatrix::Transpose(int_im) : int_im);
         }
       }

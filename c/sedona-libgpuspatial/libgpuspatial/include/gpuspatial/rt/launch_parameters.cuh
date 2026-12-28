@@ -22,6 +22,7 @@
 #include "gpuspatial/geom/point.hpp"
 #include "gpuspatial/geom/polygon.hpp"
 #include "gpuspatial/utils/array_view.hpp"
+#include "gpuspatial/rt/rert_three_pass.cuh"  // ReRT-Mux
 #include "gpuspatial/utils/queue_view.hpp"
 
 #include <thrust/pair.h>
@@ -31,6 +32,7 @@ namespace detail {
 
 template <typename POINT_T>
 struct LaunchParamsPointQuery {
+  RertThreePassHeader rert;  // ReRT-Mux: three-pass measurement, all zero in production
   using box_t = Box<POINT_T>;
   // Input
   ArrayView<box_t> rects;
@@ -44,6 +46,7 @@ struct LaunchParamsPointQuery {
 
 template <typename POINT_T>
 struct LaunchParamsBoxQuery {
+  RertThreePassHeader rert;  // ReRT-Mux: three-pass measurement, all zero in production
   using box_t = Box<POINT_T>;
   // Input
   ArrayView<box_t> rects1;
@@ -61,6 +64,7 @@ struct LaunchParamsBoxQuery {
  */
 template <typename POINT_T, typename INDEX_T>
 struct LaunchParamsPolygonPointQuery {
+  RertThreePassHeader rert;  // ReRT-Mux: three-pass measurement, all zero in production
   using point_t = POINT_T;
   using index_t = INDEX_T;
   // Either MultiPointArrayView or PointArrayView will be used
@@ -83,6 +87,7 @@ struct LaunchParamsPolygonPointQuery {
  */
 template <typename POINT_T, typename INDEX_T>
 struct LaunchParamsPointMultiPolygonQuery {
+  RertThreePassHeader rert;  // ReRT-Mux: three-pass measurement, all zero in production
   using point_t = POINT_T;
   using index_t = INDEX_T;
   using scalar_t = typename POINT_T::scalar_t;
@@ -107,6 +112,7 @@ struct LaunchParamsPointMultiPolygonQuery {
  */
 template <typename POINT_T, typename INDEX_T>
 struct LaunchParamsPolygonPolygonQuery {
+  RertThreePassHeader rert;  // ReRT-Mux: three-pass measurement, all zero in production
   using point_t = POINT_T;
   using index_t = INDEX_T;
   // Either probe_polygons or probe_multi_polygons will be used
@@ -130,6 +136,7 @@ struct LaunchParamsPolygonPolygonQuery {
  */
 template <typename POINT_T, typename INDEX_T>
 struct LaunchParamsMultiPolygonPolygonQuery {
+  RertThreePassHeader rert;  // ReRT-Mux: three-pass measurement, all zero in production
   using point_t = POINT_T;
   using index_t = INDEX_T;
   // Either probe_polygons or probe_multi_polygons will be used
