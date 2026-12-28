@@ -5,7 +5,8 @@
 // Split, the work is three steps:
 //   1. collect: the launch generates rays and traverses only; the intersection program records (pair, box)
 //      (rt/shaders/rert_split_refine_shader.cuh);
-//   2. count: a CUDA kernel tests the segments of every recorded box and adds the crossings to the pair's ring;
+//   2. count: a CUDA kernel tests the segments of every recorded box; the boxes of one ring are then sorted
+//      together and folded into one entry per (pair, ring) that a ray entered;
 //   3. resolve: a CUDA kernel per pair turns the rings' crossings into the intersection matrix, with the logic of
 //      the library's ray generation program.
 // RERT_SPLIT_REFINE_COUNT_THREADS=t runs step 2 with t threads in all (blocks of 256, each thread takes every
@@ -29,7 +30,8 @@
 #include <thrust/fill.h>
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
-#include <thrust/transform_scan.h>
+#include <thrust/reduce.h>
+#include <thrust/sort.h>
 
 #include <chrono>
 #include <cstdio>
@@ -106,61 +108,48 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
   }
   auto t1 = now();
 
-  // 2. count.  One slot per pair and ring of the pair's multi-polygon: bit 0 the crossings' parity, bit 1 the
-  // point lies on a segment.
+  // 2. count.  For every recorded box: the crossings of its segments, as (key, value) with
+  //   key   = pair << 32 | ring (counted from the multi-polygon's first ring)
+  //   value = polygon << 2 | point on a segment << 1 | parity of the crossings
+  // Then the boxes of one ring are brought together (sort) and folded into one entry.  Rings that no ray entered
+  // have no entry: the point is outside them.
   auto multi_polygons = params.multi_polygons;
   auto* query_mp = params.query_multi_polygon_ids;
   auto* query_point = params.query_point_ids;
   auto points = params.points;
-  rmm::device_uvector<uint32_t> slot_begins(n + 1, stream);
-  thrust::transform_exclusive_scan(
-      rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<size_t>(0),
-      thrust::make_counting_iterator<size_t>(n + 1), slot_begins.begin(),
-      [=] __device__(size_t i) -> uint32_t {
-        if (i >= n) return 0;
-        auto geoms = multi_polygons.get_prefix_sum_geoms();
-        auto parts = multi_polygons.get_prefix_sum_parts();
-        auto mp = query_mp[i];
-        return parts[geoms[mp + 1]] - parts[geoms[mp]];
-      },
-      uint32_t(0), thrust::plus<uint32_t>());
-  uint32_t n_slots = 0;
-  CUDA_CHECK(cudaStreamSynchronize(stream.value()));
-  CUDA_CHECK(cudaMemcpyAsync(&n_slots, slot_begins.data() + n, sizeof(n_slots),
-                             cudaMemcpyDeviceToHost, stream.value()));
-  CUDA_CHECK(cudaStreamSynchronize(stream.value()));
-  rmm::device_uvector<uint32_t> slots(n_slots, stream);
-  thrust::fill(rmm::exec_policy_nosync(stream), slots.begin(), slots.end(), 0u);
-  auto* d_slot_begins = slot_begins.data();
-  auto* d_slots = slots.data();
+  rmm::device_uvector<unsigned long long> keys(n_candidates, stream);
+  rmm::device_uvector<uint32_t> values(n_candidates, stream);
+  auto* d_keys = keys.data();
+  auto* d_values = values.data();
   auto* d_candidates = candidates.data();
   auto aabb_part_ids = params.aabb_part_ids;
   auto aabb_ring_ids = params.aabb_ring_ids;
   auto aabb_vertex_offsets = params.aabb_vertex_offsets;
   auto count_fn = [=] __device__(uint32_t c) {
-        auto candidate = d_candidates[c];
-        uint32_t i = candidate >> 32;
-        uint32_t aabb_id = candidate & 0xFFFFFFFFu;
-        auto mp = query_mp[i];
-        auto part = aabb_part_ids[aabb_id];
-        auto ring_idx = aabb_ring_ids[aabb_id];
-        const auto& p = points[query_point[i]];
-        const auto& ring = multi_polygons[mp].get_polygon(part).get_ring(ring_idx);
-        RayCrossingCounter locator;
-        locator.Init();
-        const auto& vertex_offsets = aabb_vertex_offsets[aabb_id];
-        for (auto v = vertex_offsets.first; v < vertex_offsets.second; ++v) {
-          locator.countSegment(p, ring.get_point(v), ring.get_point(v + 1));
-        }
-        auto geoms = multi_polygons.get_prefix_sum_geoms();
-        auto parts = multi_polygons.get_prefix_sum_parts();
-        uint32_t slot =
-            d_slot_begins[i] + (parts[geoms[mp] + part] - parts[geoms[mp]]) + ring_idx;
-        // once the point lies on a segment the counter stops counting, and the location is the boundary
-        // whatever the count: so the parity may be added in any order
-        if (locator.get_point_on_segment()) atomicOr(d_slots + slot, 2u);
-        if (locator.get_crossing_count() & 1u) atomicXor(d_slots + slot, 1u);
-      };
+    auto candidate = d_candidates[c];
+    uint32_t i = candidate >> 32;
+    uint32_t aabb_id = candidate & 0xFFFFFFFFu;
+    auto mp = query_mp[i];
+    auto part = aabb_part_ids[aabb_id];
+    auto ring_idx = aabb_ring_ids[aabb_id];
+    const auto& p = points[query_point[i]];
+    const auto& ring = multi_polygons[mp].get_polygon(part).get_ring(ring_idx);
+    RayCrossingCounter locator;
+    locator.Init();
+    const auto& vertex_offsets = aabb_vertex_offsets[aabb_id];
+    for (auto v = vertex_offsets.first; v < vertex_offsets.second; ++v) {
+      locator.countSegment(p, ring.get_point(v), ring.get_point(v + 1));
+    }
+    auto geoms = multi_polygons.get_prefix_sum_geoms();
+    auto parts = multi_polygons.get_prefix_sum_parts();
+    uint32_t ring_of_mp = (parts[geoms[mp] + part] - parts[geoms[mp]]) + ring_idx;
+    d_keys[c] = (static_cast<unsigned long long>(i) << 32) | ring_of_mp;
+    // once the point lies on a segment the counter stops counting, and the location is the boundary whatever
+    // the count: so the boxes of a ring may be folded in any order
+    d_values[c] = (static_cast<uint32_t>(part) << 2) |
+                  (locator.get_point_on_segment() ? 2u : 0u) |
+                  (locator.get_crossing_count() & 1u);
+  };
   if (RertSplitRefineCountThreads() > 0) {
     unsigned int blocks = (RertSplitRefineCountThreads() + 255) / 256;
     if (n_candidates > 0) {
@@ -172,10 +161,25 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
                      thrust::make_counting_iterator<uint32_t>(0),
                      thrust::make_counting_iterator<uint32_t>(n_candidates), count_fn);
   }
+  thrust::sort_by_key(rmm::exec_policy_nosync(stream), keys.begin(), keys.end(),
+                      values.begin());
+  rmm::device_uvector<unsigned long long> ring_keys(n_candidates, stream);
+  rmm::device_uvector<uint32_t> ring_values(n_candidates, stream);
+  auto ring_end = thrust::reduce_by_key(
+      rmm::exec_policy_nosync(stream), keys.begin(), keys.end(), values.begin(),
+      ring_keys.begin(), ring_values.begin(), thrust::equal_to<unsigned long long>(),
+      [] __device__(uint32_t a, uint32_t b) -> uint32_t {
+        return (a & ~3u) | ((a ^ b) & 1u) | ((a | b) & 2u);
+      });
+  // the size of the folded list (thrust waits for the kernels above before it returns the iterators)
+  const uint32_t n_rings = ring_end.first - ring_keys.begin();
   auto t2 = now();
 
-  // 3. resolve: the library's ray generation program, reading a ring's slot where it traces a ray.
+  // 3. resolve: the library's ray generation program, reading a ring's entry where it traces a ray.  A polygon
+  // whose exterior ring has no entry does not hold the point, so only the pair's entries are walked.
   auto* d_ims = params.IMs.data();
+  auto* d_ring_keys = ring_keys.data();
+  auto* d_ring_values = ring_values.data();
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
       thrust::make_counting_iterator<uint32_t>(n), [=] __device__(uint32_t i) {
@@ -183,40 +187,60 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
         auto mp = query_mp[i];
         const auto& p = points[query_point[i]];
         const auto& multi_polygon = multi_polygons[mp];
-        auto location_of = [&](uint32_t slot) {
-          uint32_t s = d_slots[slot];
-          if (s & 2u) return PointLocation::kBoundary;
-          return (s & 1u) ? PointLocation::kInside : PointLocation::kOutside;
-        };
+        bool mp_empty = multi_polygon.empty();
         if (p.empty()) {
-          if (!multi_polygon.empty()) {
+          if (!mp_empty) {
             IM |= IntersectionMatrix::EXTER_INTER_2D | IntersectionMatrix::EXTER_BOUND_1D;
           }
           d_ims[i] = IM;
           return;
         }
-        if (multi_polygon.empty()) {
+        if (mp_empty) {
           IM |= IntersectionMatrix::INTER_EXTER_0D;
-        }
-        bool matched = false;
-        uint32_t slot = d_slot_begins[i];
-        for (uint32_t part = 0; part < multi_polygon.num_polygons(); part++) {
-          auto polygon = multi_polygon.get_polygon(part);
-          uint32_t part_slot = slot;
-          slot += polygon.num_rings();
-          if (polygon.empty()) continue;
+        } else {
           IM |= IntersectionMatrix::EXTER_INTER_2D | IntersectionMatrix::EXTER_BOUND_1D;
-          auto location = location_of(part_slot);
-          PointLocation final_location = location;
-          if (location == PointLocation::kInside) {
-            for (uint32_t ring = 1; ring < polygon.num_rings(); ring++) {
-              location = location_of(part_slot + ring);
-              if (location == PointLocation::kBoundary) {
-                final_location = PointLocation::kBoundary;
-                break;
-              } else if (location == PointLocation::kInside) {
-                final_location = PointLocation::kOutside;
-                break;
+        }
+        // the pair's entries: [lo, n_rings) from the first key of pair i on
+        unsigned long long first_key = static_cast<unsigned long long>(i) << 32;
+        uint32_t lo = 0, hi = n_rings;
+        while (lo < hi) {
+          uint32_t mid = lo + (hi - lo) / 2;
+          if (d_ring_keys[mid] < first_key) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        auto geoms = multi_polygons.get_prefix_sum_geoms();
+        auto parts = multi_polygons.get_prefix_sum_parts();
+        auto location_of = [](uint32_t v) {
+          if (v & 2u) return PointLocation::kBoundary;
+          return (v & 1u) ? PointLocation::kInside : PointLocation::kOutside;
+        };
+        bool matched = false;
+        uint32_t e = lo;
+        while (e < n_rings && (d_ring_keys[e] >> 32) == i && !matched) {
+          uint32_t part = d_ring_values[e] >> 2;
+          uint32_t exterior = parts[geoms[mp] + part] - parts[geoms[mp]];
+          // the entries of this polygon: [e, part_end)
+          uint32_t part_end = e;
+          while (part_end < n_rings && (d_ring_keys[part_end] >> 32) == i &&
+                 (d_ring_values[part_end] >> 2) == part) {
+            part_end++;
+          }
+          PointLocation final_location = PointLocation::kOutside;
+          if ((d_ring_keys[e] & 0xFFFFFFFFu) == exterior) {
+            final_location = location_of(d_ring_values[e]);
+            if (final_location == PointLocation::kInside) {
+              for (uint32_t h = e + 1; h < part_end; h++) {  // the holes, in ring order
+                auto location = location_of(d_ring_values[h]);
+                if (location == PointLocation::kBoundary) {
+                  final_location = PointLocation::kBoundary;
+                  break;
+                } else if (location == PointLocation::kInside) {
+                  final_location = PointLocation::kOutside;
+                  break;
+                }
               }
             }
           }
@@ -227,7 +251,7 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
             matched = true;
             IM |= IntersectionMatrix::INTER_BOUND_0D;
           }
-          if (matched) break;
+          e = part_end;
         }
         if (!matched) IM |= IntersectionMatrix::INTER_EXTER_0D;
         d_ims[i] = IM;
@@ -235,9 +259,9 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
   auto t3 = now();
   if (mode >= 2) {
     std::fprintf(stderr,
-                 "rert_split_refine: pairs %zu, candidates %u, slots %u, collect %.2f ms, "
+                 "rert_split_refine: pairs %zu, candidates %u, rings %u, collect %.2f ms, "
                  "count %.2f ms, resolve %.2f ms\n",
-                 n, n_candidates, n_slots, ms(t0, t1), ms(t1, t2), ms(t2, t3));
+                 n, n_candidates, n_rings, ms(t0, t1), ms(t1, t2), ms(t2, t3));
   }
   return true;
 }
