@@ -23,6 +23,7 @@
 #include "gpuspatial/utils/logger.hpp"
 #include "relate/relate_predicate.cuh"
 #include "relate/rert_refine_bvh.cuh"
+#include "relate/rert_split_refine.cuh"  // ReRT-Mux
 #include "rt/shaders/shader_id.hpp"
 
 #include "rmm/cuda_stream_view.hpp"
@@ -411,6 +412,10 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    // ReRT-Mux: with RERT_SPLIT_REFINE, traversal in the launch and the segment tests in a CUDA kernel
+    if (!detail::RertSplitRefine(stream, *rt_engine_,
+                                 GetMultiPolygonPointQueryShaderId<POINT_T>(), params,
+                                 params_buffer))
     rt_engine_->Render(
         stream, GetMultiPolygonPointQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), 1, 1},

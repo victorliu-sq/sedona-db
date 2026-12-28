@@ -20,6 +20,7 @@
 #include "gpuspatial/utils/floating_point.hpp"
 #include "gpuspatial/utils/helpers.cuh"
 #include "shader_config.hpp"
+#include "rert_split_refine_shader.cuh"  // ReRT-Mux
 
 #include <cuda_runtime.h>
 #include <optix_device.h>
@@ -34,6 +35,10 @@ extern "C" __constant__ gpuspatial::detail::LaunchParamsPointMultiPolygonQuery<
 extern "C" __global__ void __intersection__gpuspatial() {
   if (RERT_PASS_DISABLED(params)) return;  // ReRT-Mux: three-pass measurement
   RERT_STAT(params, 1, 1);  // ReRT-Mux
+  if (RERT_PASS_COLLECT(params)) {  // ReRT-Mux: split refinement
+    gpuspatial::detail::RertSplitRefineIntersection(params);
+    return;
+  }
   using namespace gpuspatial;
   auto aabb_id = optixGetPrimitiveIndex();
   auto query_idx = optixGetPayload_0();
@@ -85,6 +90,10 @@ extern "C" __global__ void __intersection__gpuspatial() {
 }
 
 extern "C" __global__ void __raygen__gpuspatial() {
+  if (RERT_PASS_COLLECT(params)) {  // ReRT-Mux: split refinement
+    gpuspatial::detail::RertSplitRefineRaygen(params);
+    return;
+  }
   using namespace gpuspatial;
   using point_t = gpuspatial::ShaderPointType;
   const auto& multi_polygons = params.multi_polygons;

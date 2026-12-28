@@ -23,13 +23,21 @@ struct RertThreePassHeader {
   // RERT_THREE_PASS_STATS=1: four counters of one more full pass of a point-in-polygon launch (run before the
   // real one): trace calls, intersection program calls, those for the pair's own ring, segments tested
   unsigned long long* stats = nullptr;
+  // split refinement (relate/rert_split_refine.cuh), pass RERT_PASS_COLLECT_VALUE: where the intersection
+  // program records (pair << 32 | box)
+  unsigned int* candidate_count = nullptr;
+  unsigned long long* candidates = nullptr;
+  unsigned long long candidate_capacity = 0;
 };
 
 }  // namespace detail
 }  // namespace gpuspatial
 
 // true in pass 1 and pass 2: skip the application logic of the shader
-#define RERT_PASS_DISABLED(params) ((params).rert.pass != 0)
+#define RERT_PASS_DISABLED(params) ((params).rert.pass == 1 || (params).rert.pass == 2)
+// split refinement: the launch only records the boxes its rays enter
+#define RERT_PASS_COLLECT_VALUE 4
+#define RERT_PASS_COLLECT(params) ((params).rert.pass == RERT_PASS_COLLECT_VALUE)
 // the structure a trace call goes against: the probe in pass 2, the launch's own otherwise
 #define RERT_TRACE_HANDLE(params) \
   ((params).rert.pass == 2 ? (params).rert.probe_handle : (params).handle)
