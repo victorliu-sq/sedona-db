@@ -8,6 +8,9 @@
 //   2. count: a CUDA kernel tests the segments of every recorded box and adds the crossings to the pair's ring;
 //   3. resolve: a CUDA kernel per pair turns the rings' crossings into the intersection matrix, with the logic of
 //      the library's ray generation program.
+// RERT_SPLIT_REFINE_COUNT_THREADS=t runs step 2 with t threads in all (blocks of 256, each thread takes every
+// t-th recorded box) instead of as many as the GPU holds, so that the kernel leaves room on every SM for other
+// work; unset or 0: thrust::for_each, which fills the GPU.
 // Returns false, having done nothing, when it is off or does not apply (multi-points); the caller then launches
 // as the library does.
 #pragma once
@@ -35,6 +38,23 @@
 
 namespace gpuspatial {
 namespace detail {
+
+inline int RertSplitRefineCountThreads() {
+  static int threads = [] {
+    const char* v = std::getenv("RERT_SPLIT_REFINE_COUNT_THREADS");
+    return v == nullptr ? 0 : std::atoi(v);
+  }();
+  return threads;
+}
+
+// f(i) for i in [0, n), every thread of the grid taking every (grid size)-th i
+template <typename F>
+__global__ void RertStridedKernel(uint32_t n, F f) {
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += gridDim.x * blockDim.x) {
+    f(i);
+  }
+}
 
 inline int RertSplitRefineMode() {
   static int mode = [] {
@@ -117,9 +137,7 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
   auto aabb_part_ids = params.aabb_part_ids;
   auto aabb_ring_ids = params.aabb_ring_ids;
   auto aabb_vertex_offsets = params.aabb_vertex_offsets;
-  thrust::for_each(
-      rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
-      thrust::make_counting_iterator<uint32_t>(n_candidates), [=] __device__(uint32_t c) {
+  auto count_fn = [=] __device__(uint32_t c) {
         auto candidate = d_candidates[c];
         uint32_t i = candidate >> 32;
         uint32_t aabb_id = candidate & 0xFFFFFFFFu;
@@ -142,7 +160,18 @@ bool RertSplitRefine(const rmm::cuda_stream_view& stream, const RTEngine& rt_eng
         // whatever the count: so the parity may be added in any order
         if (locator.get_point_on_segment()) atomicOr(d_slots + slot, 2u);
         if (locator.get_crossing_count() & 1u) atomicXor(d_slots + slot, 1u);
-      });
+      };
+  if (RertSplitRefineCountThreads() > 0) {
+    unsigned int blocks = (RertSplitRefineCountThreads() + 255) / 256;
+    if (n_candidates > 0) {
+      RertStridedKernel<<<blocks, 256, 0, stream.value()>>>(n_candidates, count_fn);
+      CUDA_CHECK(cudaGetLastError());
+    }
+  } else {
+    thrust::for_each(rmm::exec_policy_nosync(stream),
+                     thrust::make_counting_iterator<uint32_t>(0),
+                     thrust::make_counting_iterator<uint32_t>(n_candidates), count_fn);
+  }
   auto t2 = now();
 
   // 3. resolve: the library's ray generation program, reading a ring's slot where it traces a ray.
