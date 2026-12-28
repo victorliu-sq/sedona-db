@@ -363,7 +363,7 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
   num_parts.shrink_to_fit(stream);
 
   // ReRT-Mux: RERT_SPLIT_REFINE_RAYS=2 puts all polygons of a multi-polygon on one z-plane
-  const bool rert_one_plane = RertSplitRefineRays() == 2;
+  const bool rert_one_plane = gpuspatial::detail::RertSplitRefineRays() == 2;
   // Fill AABBs
   thrust::transform(rmm::exec_policy_nosync(stream),
                     thrust::make_counting_iterator<uint32_t>(0),
