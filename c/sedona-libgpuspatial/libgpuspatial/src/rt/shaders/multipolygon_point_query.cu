@@ -33,6 +33,7 @@ extern "C" __constant__ gpuspatial::detail::LaunchParamsPointMultiPolygonQuery<
 
 extern "C" __global__ void __intersection__gpuspatial() {
   if (RERT_PASS_DISABLED(params)) return;  // ReRT-Mux: three-pass measurement
+  RERT_STAT(params, 1, 1);  // ReRT-Mux
   using namespace gpuspatial;
   auto aabb_id = optixGetPrimitiveIndex();
   auto query_idx = optixGetPayload_0();
@@ -57,6 +58,8 @@ extern "C" __global__ void __intersection__gpuspatial() {
     return;
   }
 
+  RERT_STAT(params, 2, 1);  // ReRT-Mux
+  RERT_STAT(params, 3, vertex_offsets.second - vertex_offsets.first);  // ReRT-Mux
   const auto& multi_polygon = multi_polygons[multi_polygon_idx];
   const auto& polygon = multi_polygon.get_polygon(part_idx);
   const auto& ring = polygon.get_ring(ring_idx);
@@ -141,6 +144,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
         locator.Init();
         origin.z = params.uniq_part_begins[reordered_multi_polygon_idx] + part;
         // test exterior
+        RERT_STAT(params, 0, 1);  // ReRT-Mux
         optixTrace(RERT_TRACE_HANDLE(params), origin, dir, tmin, tmax, 0, OptixVisibilityMask(255),
                    OPTIX_RAY_FLAG_NONE,             // OPTIX_RAY_FLAG_NONE,
                    SURFACE_RAY_TYPE,                // SBT offset
@@ -163,6 +167,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
           // test interior
           for (ring = 1; ring < polygon.num_rings(); ring++) {
             locator.Init();
+            RERT_STAT(params, 0, 1);  // ReRT-Mux
             optixTrace(RERT_TRACE_HANDLE(params), origin, dir, tmin, tmax, 0,
                        OptixVisibilityMask(255),
                        OPTIX_RAY_FLAG_NONE,             // OPTIX_RAY_FLAG_NONE,

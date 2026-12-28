@@ -20,6 +20,9 @@ struct RertThreePassHeader {
   uint32_t pass = 0;
   uint32_t reserved = 0;
   OptixTraversableHandle probe_handle = 0;
+  // RERT_THREE_PASS_STATS=1: four counters of one more full pass of a point-in-polygon launch (run before the
+  // real one): trace calls, intersection program calls, those for the pair's own ring, segments tested
+  unsigned long long* stats = nullptr;
 };
 
 }  // namespace detail
@@ -32,6 +35,10 @@ struct RertThreePassHeader {
   ((params).rert.pass == 2 ? (params).rert.probe_handle : (params).handle)
 
 #ifdef __CUDACC__
+#define RERT_STAT(params, k, n)                                                  \
+  if ((params).rert.stats != nullptr) {                                          \
+    atomicAdd((params).rert.stats + (k), static_cast<unsigned long long>(n));    \
+  }
 namespace gpuspatial {
 namespace detail {
 // an atomicOr into the results that the disabled passes leave out

@@ -2,7 +2,8 @@
 // RERT_THREE_PASS=<csv file>.  Then every RTEngine::Render call is serialized and runs its launch three times, each
 // timed from the launch call to the end of a cudaStreamSynchronize: shader disabled, probe, full.  One CSV line per
 // launch:
-//   micros,shader,dim_x,dim_y,dim_z,disabled_ms,probe_ms,full_ms
+//   micros,shader,dim_x,dim_y,dim_z,disabled_ms,probe_ms,full_ms,traces,is_calls,is_own_ring,segments
+// The last four are -1 unless RERT_THREE_PASS_STATS=1 and the launch is a point-in-polygon one (rert_three_pass.cuh).
 // With RERT_THREE_PASS_REPEAT=n the two disabled passes run n times before the full one (one line each, the full
 // time on the last).  The shares are, as in Re-RTBench: ray generation = probe / full, traversal = (disabled - probe)
 // / full, shader = (full - disabled) / full.
@@ -40,9 +41,10 @@ class ThreePass {
     std::lock_guard<std::mutex> lock(state.mutex);
     OptixTraversableHandle probe = Probe(engine, cuda_stream);
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
-    auto set_pass = [&](uint32_t pass) {
+    auto set_pass = [&](uint32_t pass, unsigned long long* stats = nullptr) {
       detail::RertThreePassHeader header;
       header.pass = pass;
+      header.stats = stats;
       header.probe_handle = probe;
       CUDA_CHECK(cudaMemcpy(const_cast<ArrayView<char>&>(params).data(), &header,
                             sizeof(header), cudaMemcpyHostToDevice));
@@ -61,6 +63,17 @@ class ThreePass {
       set_pass(2);
       double probe_ms = timed();
       double full_ms = -1;
+      long long stats[4] = {-1, -1, -1, -1};
+      if (i == state.repeat - 1 && state.stats &&
+          id.find("polygon_point_query") != std::string::npos) {
+        if (state.d_stats == nullptr) {
+          CUDA_CHECK(cudaMalloc(&state.d_stats, sizeof(stats)));
+        }
+        CUDA_CHECK(cudaMemset(state.d_stats, 0, sizeof(stats)));
+        set_pass(0, static_cast<unsigned long long*>(state.d_stats));
+        timed();
+        CUDA_CHECK(cudaMemcpy(stats, state.d_stats, sizeof(stats), cudaMemcpyDeviceToHost));
+      }
       if (i == state.repeat - 1) {
         set_pass(0);
         full_ms = timed();
@@ -68,9 +81,9 @@ class ThreePass {
       auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();
-      std::fprintf(state.file, "%lld,%s,%u,%u,%u,%.4f,%.4f,%.4f\n",
+      std::fprintf(state.file, "%lld,%s,%u,%u,%u,%.4f,%.4f,%.4f,%lld,%lld,%lld,%lld\n",
                    static_cast<long long>(micros), id.c_str(), dim.x, dim.y, dim.z,
-                   disabled_ms, probe_ms, full_ms);
+                   disabled_ms, probe_ms, full_ms, stats[0], stats[1], stats[2], stats[3]);
     }
     std::fflush(state.file);
   }
@@ -80,6 +93,8 @@ class ThreePass {
     std::mutex mutex;
     FILE* file = nullptr;
     int repeat = 1;
+    bool stats = false;
+    void* d_stats = nullptr;
     std::map<const void*, OptixTraversableHandle> probes;
   };
 
@@ -91,9 +106,12 @@ class ThreePass {
         s->file = std::fopen(path, "a");
         if (s->file != nullptr) {
           std::fprintf(s->file,
-                       "micros,shader,dim_x,dim_y,dim_z,disabled_ms,probe_ms,full_ms\n");
+                       "micros,shader,dim_x,dim_y,dim_z,disabled_ms,probe_ms,full_ms,traces,is_calls,"
+                       "is_own_ring,segments\n");
         }
       }
+      const char* stats = std::getenv("RERT_THREE_PASS_STATS");
+      s->stats = stats != nullptr && stats[0] == '1';
       const char* repeat = std::getenv("RERT_THREE_PASS_REPEAT");
       if (repeat != nullptr && std::atoi(repeat) > 0) s->repeat = std::atoi(repeat);
       return s;
