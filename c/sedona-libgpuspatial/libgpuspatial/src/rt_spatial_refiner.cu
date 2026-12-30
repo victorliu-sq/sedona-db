@@ -16,6 +16,7 @@
 // specific language governing permissions and limitations
 // under the License.
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
 #include "gpuspatial/loader/parallel_wkb_loader.hpp"
 #include "gpuspatial/refine/rert_probe_geometries_cache.hpp"  // ReRT-Mux
 #include "gpuspatial/refine/rt_spatial_refiner.cuh"
@@ -108,6 +109,7 @@ void RTSpatialRefiner::Clear() {
 }
 
 void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
+  rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:wkb_to_gpu");
   RertMemoryLedgerScope rert_ledger("refiner.push_build", build_array->length);  // ReRT-Mux: a = build geometries
@@ -123,6 +125,7 @@ void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
 }
 
 void RTSpatialRefiner::FinishBuilding() {
+  rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:wkb_to_gpu");
   RertMemoryLedgerScope rert_ledger("refiner.finish_building");  // ReRT-Mux
@@ -152,6 +155,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   if (len == 0) {
     return 0;
   }
+  rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
 
   if (config_.pipeline_batches > 1) {
     return RefinePipelined(probe_array, predicate, build_indices, probe_indices, len);
@@ -299,6 +303,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
                                            Predicate predicate, uint32_t* build_indices,
                                            uint32_t* probe_indices, uint32_t len) {
   if (len == 0) return 0;
+  rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   RertMemoryLedgerScope rert_ledger("refiner.refine_pipelined", len);  // ReRT-Mux: a = candidate pairs
   auto main_stream = stream_pool_->get_stream();
 

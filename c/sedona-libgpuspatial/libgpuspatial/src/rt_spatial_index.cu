@@ -18,6 +18,7 @@
 #include "gpuspatial/index/rt_spatial_index.cuh"
 #include "gpuspatial/index/rert_point_wkb.cuh"  // ReRT-Mux
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
 #include "gpuspatial/rt/launch_parameters.cuh"
 #include "gpuspatial/utils/launcher.hpp"
@@ -290,6 +291,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Clear() {
 
 template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::PushBuild(const box_t* rects, uint32_t n_rects) {
+  rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   GPUSPATIAL_LOG_INFO("RTSpatialIndex %p (Free %zu MB), PushBuild, Rectangles %zu", this,
                       rmm::available_device_memory().first / 1024 / 1024, n_rects);
   if (n_rects == 0) return;
@@ -313,6 +315,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::PushBuild(const box_t* rects, uint32_t n_r
 
 template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
+  rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:build_index");
   RertMemoryLedgerScope rert_ledger("index.finish_building");  // ReRT-Mux
@@ -368,6 +371,7 @@ template <typename SCALAR_T, int N_DIM>
 bool RTSpatialIndex<SCALAR_T, N_DIM>::RertProbePointWkb(
     const uint8_t* const* runs, const uint32_t* run_points, uint32_t n_runs,
     std::vector<uint32_t>* build_indices, std::vector<uint32_t>* probe_indices) {
+  rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   auto stream = stream_pool_->get_stream();
   rmm::device_uvector<point_t> points{0, stream};
   {
@@ -394,6 +398,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
   // Tracing. InProceedings of the 30th ACM SIGPLAN Annual Symposium on Principles and
   // Practice of Parallel Programming 2025"
   if (n_rects == 0) return;
+  rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:filter");
   RertMemoryLedgerScope rert_ledger("index.probe", n_rects);  // ReRT-Mux: a = probe boxes

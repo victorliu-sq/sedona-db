@@ -19,6 +19,7 @@
 #include "gpuspatial/utils/exception.hpp"
 #include "gpuspatial/utils/logger.hpp"
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_three_pass.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
 
@@ -191,22 +192,27 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
     emitDesc.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
     emitDesc.result = reinterpret_cast<CUdeviceptr>(compacted_size.data());
 
-    OPTIX_CHECK(optixAccelBuild(optix_context_, cuda_stream, &accelOptions, &build_input,
-                                1, reinterpret_cast<CUdeviceptr>(temp_buf.data()),
-                                blas_buffer_sizes.tempSizeInBytes,
-                                reinterpret_cast<CUdeviceptr>(uncompacted_buf.data()),
-                                uncompacted_buf.size(), &traversable, &emitDesc, 1));
+    {
+      rert::LaunchGate::OptixScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
+      OPTIX_CHECK(optixAccelBuild(optix_context_, cuda_stream, &accelOptions, &build_input,
+                                  1, reinterpret_cast<CUdeviceptr>(temp_buf.data()),
+                                  blas_buffer_sizes.tempSizeInBytes,
+                                  reinterpret_cast<CUdeviceptr>(uncompacted_buf.data()),
+                                  uncompacted_buf.size(), &traversable, &emitDesc, 1));
+    }
 
     auto size = compacted_size.value(cuda_stream);
     out_buf.resize(size, cuda_stream);
     // ReRT-Mux: a = boxes, b = the BVH after compaction; scratch, uncompacted and compacted BVH are all held here
     RertMemoryLedger("bvh.compacted", "at", num_prims, size);
+    rert::LaunchGate::OptixScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
     OPTIX_CHECK(optixAccelCompact(optix_context_, cuda_stream, traversable,
                                   reinterpret_cast<CUdeviceptr>(out_buf.data()),
                                   out_buf.size(), &traversable));
   } else {
     out_buf.resize(blas_buffer_sizes.outputSizeInBytes, cuda_stream);
 
+    rert::LaunchGate::OptixScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
     OPTIX_CHECK(optixAccelBuild(
         optix_context_, cuda_stream, &accelOptions, &build_input, 1,
         reinterpret_cast<CUdeviceptr>(temp_buf.data()), blas_buffer_sizes.tempSizeInBytes,
@@ -231,9 +237,12 @@ void RTEngine::Render(cudaStream_t cuda_stream, const std::string& id, dim3 dim,
     });
     return;
   }
-  OPTIX_CHECK(optixLaunch(resources_.at(id).pipeline, cuda_stream,
-                          reinterpret_cast<CUdeviceptr>(params.data()), params.size(),
-                          &resources_.at(id).sbt, dim.x, dim.y, dim.z));
+  {
+    rert::LaunchGate::OptixScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
+    OPTIX_CHECK(optixLaunch(resources_.at(id).pipeline, cuda_stream,
+                            reinterpret_cast<CUdeviceptr>(params.data()), params.size(),
+                            &resources_.at(id).sbt, dim.x, dim.y, dim.z));
+  }
   // ReRT-Mux: RERT_SYNC_AFTER_LAUNCH=1 in the environment: wait here for the launch to finish.  The callers read a
   // result of the launch right after this returns (a counter, with cudaMemcpyAsync into pageable host memory); the
   // CUDA driver then holds its lock until the launch is done, and no other thread can submit anything to the GPU
