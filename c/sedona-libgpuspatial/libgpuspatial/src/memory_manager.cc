@@ -64,6 +64,31 @@ rmm::mr::callback_memory_resource RertDispatch(RertSlots* slots) {
       }};
 }
 
+// ReRT-Mux: RERT_DEVICE_SHARED=1 with RERT_CUDA_CONTEXTS.  One resource for every CUDA context of the process: the
+// device memory one context allocates can be used in the others of the same process (measured on this driver:
+// kernels and OptiX launches in one context read and write what another allocated), so the contexts need no memory
+// of their own.  Counted for RERT_CUDA_CONTEXT_STATS under the context of the calling thread.  `mr` is never
+// destroyed.
+rmm::mr::callback_memory_resource RertShared(cuda::mr::any_resource<cuda::mr::device_accessible>* mr) {
+  return rmm::mr::callback_memory_resource{
+      [mr](std::size_t n, cuda::stream_ref stream, void*) {
+        const int slot = rert::CudaContexts::ThreadSlot();
+        void* p = nullptr;
+        try {
+          p = mr->allocate(stream, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        } catch (...) {
+          rert::CudaContextStats::instance().Failed(slot, n);
+          throw;
+        }
+        rert::CudaContextStats::instance().Allocated(slot, n);
+        return p;
+      },
+      [mr](void* p, std::size_t n, cuda::stream_ref stream, void*) {
+        mr->deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        rert::CudaContextStats::instance().Returned(rert::CudaContexts::ThreadSlot(), n);
+      }};
+}
+
 // ReRT-Mux: RERT_DEVICE_ELASTIC (rert_elastic_memory.hpp).  `arenas` holds the small blocks of every context; the
 // other blocks are taken from the device and given back to it, in the context that is current on the calling
 // thread.  Neither `arenas` nor `device` is ever destroyed.
@@ -193,7 +218,23 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     rert::CudaContextStats::instance().Start({reserved});
     tracker_.emplace(RertDispatch(new RertSlots{mr}));
   };
-  if (rert::ElasticMemory::instance().enabled()) {
+  const char* rert_shared = std::getenv("RERT_DEVICE_SHARED");
+  if (rert_contexts > 1 && rert_shared != nullptr && std::atoi(rert_shared) > 0) {
+    // ReRT-Mux: RERT_DEVICE_SHARED, one arena (RERT_DEVICE_ARENA percent of the free device memory, else the
+    // pool's percent), allocated in context 0 and used by every context
+    const char* arena = std::getenv("RERT_DEVICE_ARENA");
+    const int percent = arena != nullptr && std::atoi(arena) > 0 ? std::min(std::atoi(arena), 100)
+                                                                  : std::max(1, std::min(init_pool_precent, 100));
+    const size_t bytes = rmm::percent_of_free_device_memory(percent);
+    rert::CudaContexts::instance().Use(0);
+    auto* shared = new cuda::mr::any_resource<cuda::mr::device_accessible>(
+        rmm::mr::arena_memory_resource{cuda_mr, bytes});
+    GPUSPATIAL_LOG_INFO("ReRT-Mux: %d CUDA contexts share one arena of %zu MB", rert_contexts, bytes >> 20);
+    std::vector<size_t> reserved(rert_contexts, 0);
+    reserved[0] = bytes;
+    rert::CudaContextStats::instance().Start(reserved);
+    tracker_.emplace(RertShared(shared));
+  } else if (rert::ElasticMemory::instance().enabled()) {
     // ReRT-Mux: RERT_DEVICE_ELASTIC, with one context or with several
     const size_t arena_bytes = rert::ElasticMemory::instance().arena_mb() << 20;
     auto* arenas = new RertSlots();
