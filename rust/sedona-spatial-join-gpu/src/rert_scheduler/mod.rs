@@ -38,7 +38,7 @@
 //! RERT_SCHEDULER_LOG=1: one line on stderr per join.  With RERT_CUDA_CONTEXT_STATS=<dir>, one line per join in
 //! <dir>/scheduler_joins.csv: ms since the first join when it was admitted, context, megabytes of its build side,
 //! whether it built its index (1) or found it (0), megabytes estimated, megabytes at its peak, megabytes it left
-//! behind (in the caches), ms it waited for admission, ms from admission to its end.
+//! behind (in the caches), ms it waited for admission, ms from admission to its end, the join's number.
 //! RERT_SCHEDULER_MAX_WAIT_MS (20000 unless set): a join that has waited this long is let in whatever the budget
 //! says, so that joins which wait for each other's memory do not wait for ever.
 
@@ -147,7 +147,7 @@ static GLOBAL: LazyLock<Option<RertScheduler>> = LazyLock::new(|| {
         let mut file = File::create(format!("{dir}/scheduler_joins.csv")).ok()?;
         writeln!(
             file,
-            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms"
+            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join"
         )
         .ok()?;
         Some(Mutex::new(file))
@@ -310,7 +310,7 @@ impl Drop for RertJoinTicket {
             let mb = |bytes: u64| bytes as f64 / 1048576.0;
             let _ = writeln!(
                 record.lock(),
-                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{}",
+                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{}",
                 (self.admitted - self.scheduler.started).as_millis(),
                 self.context,
                 mb(self.build_bytes as u64),
@@ -319,7 +319,8 @@ impl Drop for RertJoinTicket {
                 mb(peak),
                 mb(left),
                 self.waited.as_millis(),
-                self.admitted.elapsed().as_millis()
+                self.admitted.elapsed().as_millis(),
+                self.join
             );
         }
     }

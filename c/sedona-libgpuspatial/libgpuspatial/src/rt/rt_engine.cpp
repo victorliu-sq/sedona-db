@@ -20,6 +20,7 @@
 #include "gpuspatial/utils/logger.hpp"
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_optix_contexts.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_three_pass.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
@@ -300,6 +301,7 @@ void RTEngine::Render(cudaStream_t cuda_stream, const std::string& id, dim3 dim,
   }
   {
     rert::LaunchGate::OptixScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
+    rert::LaunchStats::Scope rert_launch_stats(id.c_str(), dim.x * dim.y * dim.z, true);  // ReRT-Mux: RERT_LAUNCH_STATS
     OPTIX_CHECK(optixLaunch(resources_.at(id).pipeline, cuda_stream,
                             reinterpret_cast<CUdeviceptr>(params.data()), params.size(),
                             &resources_.at(id).sbt, dim.x, dim.y, dim.z));
