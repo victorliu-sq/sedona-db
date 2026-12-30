@@ -22,9 +22,17 @@
 //                        number of rays), the milliseconds the optixLaunch call lasted on the calling thread
 //   <dir>/calls.csv      one line per call into the library that does GPU work for a join: ms since the start,
 //                        join, context, what (probe: the filter of one batch; refine: the refinement of one batch;
-//                        build), the milliseconds it lasted
+//                        build), a number that depends on what, the milliseconds it lasted.  Also in this file:
+//                          refine.load, refine.evaluate, refine.copy_result: the three steps of a refine, one after
+//                            the other; eval.sort, eval.bvh, eval.launch, eval.filter, eval.compact: the steps of
+//                            refine.evaluate for points against multi-polygons.  To time a step, the thread waits at
+//                            the step's end for its own CUDA stream; that wait is the only thing this switch changes.
+//                          device_take, device_return: one block taken from the device with cudaMalloc or returned
+//                            with cudaFree (RERT_DEVICE_ELASTIC); the number is the block's size in MB
 // The launches of a join, their widths and the share of a probe's time that its optixLaunch calls take say how
 // much there is to merge.
+
+#include <cuda_runtime.h>
 
 #include <chrono>
 #include <cstdint>
@@ -73,6 +81,19 @@ class LaunchStats {
     clock::time_point start_;
   };
 
+  // Times one step of a call: from here until the work the step put on `stream` is done
+  class Step {
+   public:
+    Step(const char* what, cudaStream_t stream) : stream_(stream), scope_(what, 0, false) {}
+    ~Step() {
+      if (instance().enabled_) cudaStreamSynchronize(stream_);
+    }
+
+   private:
+    cudaStream_t stream_;
+    Scope scope_;  // destroyed, and so recorded, after the wait above
+  };
+
  private:
   struct Record {
     double at_ms;
@@ -101,9 +122,9 @@ class LaunchStats {
       std::fclose(f);
     }
     if (FILE* f = std::fopen((dir_ + "/calls.csv").c_str(), "w")) {
-      std::fprintf(f, "ms,join,context,what,call_ms\n");
+      std::fprintf(f, "ms,join,context,what,number,call_ms\n");
       for (auto& r : calls_) {
-        std::fprintf(f, "%.3f,%llu,%d,%s,%.4f\n", r.at_ms, (unsigned long long)r.join, r.context, r.what.c_str(), r.ms);
+        std::fprintf(f, "%.3f,%llu,%d,%s,%u,%.4f\n", r.at_ms, (unsigned long long)r.join, r.context, r.what.c_str(), r.width, r.ms);
       }
       std::fclose(f);
     }

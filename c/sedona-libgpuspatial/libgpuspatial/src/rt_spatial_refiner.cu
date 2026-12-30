@@ -17,6 +17,7 @@
 // under the License.
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/loader/parallel_wkb_loader.hpp"
 #include "gpuspatial/refine/rert_probe_geometries_cache.hpp"  // ReRT-Mux
 #include "gpuspatial/refine/rt_spatial_refiner.cuh"
@@ -175,6 +176,8 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
 #endif
   SpatialRefinerContext ctx;
   ctx.cuda_stream = rert_stream();
+  std::optional<rert::LaunchStats::Step> rert_stats;  // ReRT-Mux: RERT_LAUNCH_STATS
+  rert_stats.emplace("refine.load", ctx.cuda_stream.value());
 
   IndicesMap probe_indices_map;
   rmm::device_uvector<uint32_t> d_probe_indices(len, ctx.cuda_stream);
@@ -236,6 +239,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
 
   rert_range.emplace("rert:refine");
   rert_step.emplace("refiner.refine.evaluate");  // ReRT-Mux
+  rert_stats.emplace("refine.evaluate", ctx.cuda_stream.value());  // ReRT-Mux
 #ifdef GPUSPATIAL_PROFILING
   sw.start();
 #endif
@@ -270,6 +274,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
 #endif
   rert_range.emplace("rert:copy_result");
   rert_step.emplace("refiner.refine.copy_result");  // ReRT-Mux
+  rert_stats.emplace("refine.copy_result", ctx.cuda_stream.value());  // ReRT-Mux
   d_probe_indices.resize(new_size, ctx.cuda_stream);
 
   thrust::gather(rmm::exec_policy_nosync(ctx.cuda_stream),

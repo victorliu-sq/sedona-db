@@ -19,6 +19,7 @@
 #include "gpuspatial/mem/rert_elastic_memory.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
 #include "rmm/aligned.hpp"
 #include "rmm/mr/callback_memory_resource.hpp"
 #include "rmm/mr/cuda_memory_resource.hpp"
@@ -93,6 +94,7 @@ rmm::mr::callback_memory_resource RertElastic(RertSlots* arenas, RertRanges* ran
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(elastic.wait_ms());
         for (;;) {
           try {
+            rert::LaunchStats::Scope rert_stats("device_take", n >> 20, false);  // RERT_LAUNCH_STATS
             p = device->allocate(stream, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
             break;
           } catch (...) {
@@ -109,6 +111,7 @@ rmm::mr::callback_memory_resource RertElastic(RertSlots* arenas, RertRanges* ran
       [arenas, device, ranges](void* p, std::size_t n, cuda::stream_ref stream, void*) {
         const int slot = rert::CudaContexts::ThreadSlot();
         if (rert::ElasticMemory::instance().Given(p, n)) {
+          rert::LaunchStats::Scope rert_stats("device_return", n >> 20, false);  // RERT_LAUNCH_STATS
           device->deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
         } else {
           size_t arena = slot;

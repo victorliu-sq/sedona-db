@@ -24,6 +24,9 @@
 #include "relate/relate_predicate.cuh"
 #include "relate/rert_refine_bvh.cuh"
 #include "relate/rert_split_refine.cuh"  // ReRT-Mux
+#include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
+
+#include <optional>
 #include "rt/shaders/shader_id.hpp"
 
 #include "rmm/cuda_stream_view.hpp"
@@ -303,6 +306,8 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
   auto invalid_tuple = thrust::make_tuple(std::numeric_limits<INDEX_T>::max(),
                                           std::numeric_limits<INDEX_T>::max());
 
+  std::optional<rert::LaunchStats::Step> rert_stats;  // ReRT-Mux: RERT_LAUNCH_STATS
+  rert_stats.emplace("eval.sort", stream.value());
   // Sort by polygon id
   thrust::sort(rmm::exec_policy_nosync(stream), zip_begin, zip_end,
                [] __device__(const thrust::tuple<INDEX_T, INDEX_T>& tu1,
@@ -348,6 +353,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     }
     auto ids_end = std::min(ids_begin + batch_size, ids_size);
     auto ids_size_batch = ids_end - ids_begin;
+    rert_stats.emplace("eval.bvh", stream.value());  // ReRT-Mux
 
     if (!rert_shared) {  // ReRT-Mux: the shared BVH holds every multi-polygon
     // Extract multi polygon IDs in this batch
@@ -379,6 +385,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
                  config_.segs_per_aabb, bvh_buffer, aabb_multi_poly_ids, aabb_part_ids,
                  aabb_ring_ids, aabb_vertex_offsets, uniq_part_begins);
 
+    rert_stats.emplace("eval.launch", stream.value());  // ReRT-Mux
     params_t params;
 
     params.points = point_array;
@@ -421,6 +428,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
         dim3{static_cast<unsigned int>(ids_size_batch), 1, 1},
         ArrayView<char>((char*)params_buffer.data(), params_buffer.size()));
 
+    rert_stats.emplace("eval.filter", stream.value());  // ReRT-Mux
     thrust::transform(
         rmm::exec_policy_nosync(stream),
         thrust::make_zip_iterator(thrust::make_tuple(point_ids.begin() + ids_begin,
@@ -441,6 +449,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
           return detail::EvaluatePredicate(predicate, IM) ? res : invalid_tuple;
         });
   }
+  rert_stats.emplace("eval.compact", stream.value());  // ReRT-Mux
   auto end = thrust::remove_if(rmm::exec_policy_nosync(stream), zip_begin, zip_end,
                                [=] __device__(const thrust::tuple<INDEX_T, INDEX_T>& tu) {
                                  return tu == invalid_tuple;
