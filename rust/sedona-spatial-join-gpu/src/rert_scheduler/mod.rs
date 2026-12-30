@@ -57,8 +57,8 @@ use arrow_array::{Array, BinaryViewArray};
 use parking_lot::{Condvar, Mutex};
 use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
 
-/// A build side as the scheduler tells one from another: its rows, the bytes of its geometries, and the
-/// addresses of their buffers (the same table gives the same buffers to every query)
+/// A build side as the scheduler tells one from another: its rows, and the addresses and the number of the
+/// buffers of its geometries (the same table gives the same buffers to every query)
 pub(crate) type RertBuildKey = (usize, usize, usize);
 
 /// What a join tells the scheduler about itself.
@@ -70,7 +70,9 @@ pub(crate) struct RertJoinRequest {
 
 impl RertJoinRequest {
     pub(crate) fn of(build: &[EvaluatedBatch]) -> Self {
-        let (mut rows, mut bytes, mut addresses) = (0usize, 0usize, 0usize);
+        let (mut rows, mut bytes) = (0usize, 0usize);
+        // every buffer once, however the batches share them: the batches of a build side differ from query to query
+        let mut buffers: Vec<usize> = Vec::new();
         for batch in build {
             let array = batch.geom_array.geometry_array();
             rows += array.len();
@@ -78,14 +80,17 @@ impl RertJoinRequest {
                 Some(views) => {
                     bytes += views.total_buffer_bytes_used();
                     for buffer in views.data_buffers() {
-                        addresses ^= buffer.as_ptr() as usize;
+                        buffers.push(buffer.as_ptr() as usize);
                     }
                 }
                 None => bytes += array.get_buffer_memory_size(),
             }
         }
+        buffers.sort_unstable();
+        buffers.dedup();
+        let addresses = buffers.iter().fold(0usize, |sum, a| sum.wrapping_add(*a));
         Self {
-            build_key: (rows, bytes, addresses),
+            build_key: (rows, addresses, buffers.len()),
             build_bytes: bytes,
             build_rows: rows,
         }
