@@ -33,6 +33,7 @@
 #include <optix_stubs.h>
 #include <unistd.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -233,6 +234,17 @@ void RTEngine::Render(cudaStream_t cuda_stream, const std::string& id, dim3 dim,
   OPTIX_CHECK(optixLaunch(resources_.at(id).pipeline, cuda_stream,
                           reinterpret_cast<CUdeviceptr>(params.data()), params.size(),
                           &resources_.at(id).sbt, dim.x, dim.y, dim.z));
+  // ReRT-Mux: RERT_SYNC_AFTER_LAUNCH=1 in the environment: wait here for the launch to finish.  The callers read a
+  // result of the launch right after this returns (a counter, with cudaMemcpyAsync into pageable host memory); the
+  // CUDA driver then holds its lock until the launch is done, and no other thread can submit anything to the GPU
+  // in that time.  cudaStreamSynchronize waits without that lock, so the launches of other threads can start.
+  static const bool rert_sync_after_launch = [] {
+    const char* v = std::getenv("RERT_SYNC_AFTER_LAUNCH");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (rert_sync_after_launch) {
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+  }
 }
 
 OptixDeviceContext RTEngine::get_context() const { return optix_context_; }
