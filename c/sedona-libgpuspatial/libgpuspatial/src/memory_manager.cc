@@ -16,6 +16,7 @@
 // under the License.
 
 #include "gpuspatial/mem/memory_manager.hpp"
+#include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
 #include "rmm/aligned.hpp"
 #include "rmm/mr/callback_memory_resource.hpp"
@@ -35,6 +36,32 @@
 #include <vector>
 
 namespace gpuspatial {
+namespace {
+// ReRT-Mux: the resource that hands every allocation and every return to the resource of the CUDA context that is
+// current on the calling thread (RERT_CUDA_CONTEXTS), and counts them for RERT_CUDA_CONTEXT_STATS.  `slots` is
+// never destroyed.
+using RertSlots = std::vector<cuda::mr::any_resource<cuda::mr::device_accessible>>;
+rmm::mr::callback_memory_resource RertDispatch(RertSlots* slots) {
+  return rmm::mr::callback_memory_resource{
+      [slots](std::size_t n, cuda::stream_ref stream, void*) {
+        const int slot = rert::CudaContexts::ThreadSlot();
+        void* p = nullptr;
+        try {
+          p = (*slots)[slot].allocate(stream, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        } catch (...) {
+          rert::CudaContextStats::instance().Failed(slot, n);
+          throw;
+        }
+        rert::CudaContextStats::instance().Allocated(slot, n);
+        return p;
+      },
+      [slots](void* p, std::size_t n, cuda::stream_ref stream, void*) {
+        const int slot = rert::CudaContexts::ThreadSlot();
+        (*slots)[slot].deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        rert::CudaContextStats::instance().Returned(slot, n);
+      }};
+}
+}  // namespace
 namespace detail {
 inline long long get_free_physical_memory() {
 #if defined(_WIN32)
@@ -107,6 +134,15 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
   // (rert_cuda_contexts.hpp: an object's calls all run in the object's context).  These resources are never
   // destroyed: their memory would have to be returned with their context current.
   const int rert_contexts = rert::CudaContextCount();
+  // RERT_CUDA_CONTEXT_STATS with one context: the same resource as without it, behind the counting one
+  auto rert_single = [this](cuda::mr::any_resource<cuda::mr::device_accessible> mr, size_t reserved) {
+    if (!rert::CudaContextStats::instance().enabled()) {
+      tracker_.emplace(mr);
+      return;
+    }
+    rert::CudaContextStats::instance().Start({reserved});
+    tracker_.emplace(RertDispatch(new RertSlots{mr}));
+  };
   if (rert_contexts > 1) {
     const char* arena = std::getenv("RERT_DEVICE_ARENA");
     const int arena_percent = arena != nullptr ? std::min(std::atoi(arena), 100) : 0;
@@ -135,16 +171,10 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     rert::CudaContexts::instance().Use(0);
     GPUSPATIAL_LOG_INFO("ReRT-Mux: %d CUDA contexts, %zu MB of device memory for context 0, %zu MB for each other",
                         rert_contexts, big_bytes / 1024 / 1024, small_bytes / 1024 / 1024);
-    rmm::mr::callback_memory_resource dispatch{
-        [slots](std::size_t n, cuda::stream_ref stream, void*) {
-          return (*slots)[rert::CudaContexts::ThreadSlot()].allocate(stream, n,
-                                                                     rmm::CUDA_ALLOCATION_ALIGNMENT);
-        },
-        [slots](void* p, std::size_t n, cuda::stream_ref stream, void*) {
-          (*slots)[rert::CudaContexts::ThreadSlot()].deallocate(stream, p, n,
-                                                                rmm::CUDA_ALLOCATION_ALIGNMENT);
-        }};
-    tracker_.emplace(dispatch);
+    std::vector<size_t> reserved(rert_contexts, small_bytes);
+    reserved[0] = big_bytes;
+    rert::CudaContextStats::instance().Start(reserved);
+    tracker_.emplace(RertDispatch(slots));
   } else if (use_pool_) {
     auto safe_precent = std::max(0, std::min(init_pool_precent, 100));
     auto pool_bytes = rmm::percent_of_free_device_memory(safe_precent);
@@ -165,13 +195,13 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
       GPUSPATIAL_LOG_INFO("ReRT-Mux: RMM arena memory resource with size %zu MB",
                           arena_bytes / 1024 / 1024);
       rmm::mr::arena_memory_resource arena_mr{cuda_mr, arena_bytes};
-      tracker_.emplace(arena_mr);
+      rert_single(arena_mr, arena_bytes);
     } else {
       PoolMR pool_mr{cuda_mr, pool_bytes};
-      tracker_.emplace(pool_mr);
+      rert_single(pool_mr, pool_bytes);
     }
   } else {
-    tracker_.emplace(cuda_mr);
+    rert_single(cuda_mr, 0);
   }
 
   rmm::mr::set_current_device_resource(*tracker_);

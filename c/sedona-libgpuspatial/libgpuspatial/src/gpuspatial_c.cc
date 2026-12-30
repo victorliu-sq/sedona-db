@@ -20,6 +20,7 @@
 #include "gpuspatial/index/spatial_index.hpp"
 #include "gpuspatial/mem/memory_manager.hpp"
 #include "gpuspatial/refine/rt_spatial_refiner.hpp"
+#include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rt_engine.hpp"
 #include "gpuspatial/utils/exception.hpp"
@@ -202,6 +203,8 @@ struct GpuSpatialIndexFloat2DExporter {
   }
 
   static int CPushBuild(self_t* self, const float* buf, uint32_t n_rects) {
+    gpuspatial::rert::CudaContextStats::Call rert_call(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data), [&] {
       auto* rects = reinterpret_cast<const spatial_index_t::box_t*>(buf);
       use_index(self).PushBuild(rects, n_rects);
@@ -209,6 +212,8 @@ struct GpuSpatialIndexFloat2DExporter {
   }
 
   static int CFinishBuilding(self_t* self) {
+    gpuspatial::rert::CudaContextStats::Call rert_call(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data),
                        [&] { use_index(self).FinishBuilding(); });
   }
@@ -219,6 +224,8 @@ struct GpuSpatialIndexFloat2DExporter {
                                     const uint32_t* probe_indices, uint32_t length,
                                     void* user_data),
                     void* user_data) {
+    gpuspatial::rert::CudaContextStats::Call rert_call(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
     auto* p_ctx = static_cast<context_t*>(context->private_data);
     // Do not use SafeExecute because this method is thread-safe and we don't want to set
     // last_error for the whole index if one thread encounters an error
@@ -246,6 +253,8 @@ struct GpuSpatialIndexFloat2DExporter {
                                                 const uint32_t* probe_indices,
                                                 uint32_t length, void* user_data),
                                 void* user_data) {
+    gpuspatial::rert::CudaContextStats::Call rert_call(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
     auto* p_ctx = static_cast<context_t*>(context->private_data);
     try {
       auto& buff = p_ctx->payload;
@@ -373,6 +382,8 @@ struct GpuSpatialRefinerExporter {
   }
 
   static int CPushBuild(SedonaSpatialRefiner* self, const ArrowArray* build_array) {
+    gpuspatial::rert::CudaContextStats::Call rert_call(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data), [&] {
       auto* private_data = static_cast<private_data_t*>(self->private_data);
       auto* array_view = private_data->payload.build_array_view.get();
@@ -388,6 +399,8 @@ struct GpuSpatialRefinerExporter {
   }
 
   static int CFinishBuilding(SedonaSpatialRefiner* self) {
+    gpuspatial::rert::CudaContextStats::Call rert_call(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data),
                        [&] { use_refiner(self).FinishBuilding(); });
   }
@@ -397,6 +410,8 @@ struct GpuSpatialRefinerExporter {
                      SedonaSpatialRelationPredicate predicate, uint32_t* build_indices,
                      uint32_t* probe_indices, uint32_t indices_size,
                      uint32_t* new_indices_size) {
+    gpuspatial::rert::CudaContextStats::Call rert_call(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data), [&] {
       // We need to create a local ArrayView to make sure this method is thread-safe
       ArrowError arrow_error;
