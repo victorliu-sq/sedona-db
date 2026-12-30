@@ -1,0 +1,303 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! ReRT-Mux: RERT_SCHEDULER=1 in the environment.  The scheduler of the spatial joins on the GPU: every join asks
+//! it for admission before it builds or looks up its index, and gets a ticket.
+//!
+//! ```text
+//! let ticket = RertScheduler::global()?.admit(RertJoinRequest::of(&build_side));   // may wait here
+//! ... ticket.context() is the CUDA context the join's GPU work runs in ...
+//! drop(ticket)                                                                     // the join is over
+//! ```
+//!
+//! Behind this interface, one file each:
+//! * `budget`: the device memory the running joins and the caches may hold together.  A join that does not fit
+//!   waits in `admit` instead of failing in the middle of its work.
+//! * `queue`: who goes first among the waiting joins.
+//! * `placement`: the CUDA context of a join (RERT_CUDA_CONTEXTS of them, all alike).
+//! * `estimate`: the device memory a join will need.
+//!
+//! It needs RERT_DEVICE_ELASTIC (libgpuspatial mem/rert_elastic_memory.hpp): device memory that is taken when a
+//! join needs it and returned afterwards, in any context, and counted per join.  Without it the scheduler still
+//! places the joins but knows nothing of the memory and lets every join in.
+//!
+//! RERT_SCHEDULER_LOG=1: one line on stderr per join.  With RERT_CUDA_CONTEXT_STATS=<dir>, one line per join in
+//! <dir>/scheduler_joins.csv: ms since the first join when it was admitted, context, megabytes of its build side,
+//! whether it built its index (1) or found it (0), megabytes estimated, megabytes at its peak, megabytes it left
+//! behind (in the caches), ms it waited for admission, ms from admission to its end.
+//! RERT_SCHEDULER_MAX_WAIT_MS (20000 unless set): a join that has waited this long is let in whatever the budget
+//! says, so that joins which wait for each other's memory do not wait for ever.
+
+mod budget;
+mod estimate;
+mod placement;
+mod queue;
+
+use std::fs::File;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use arrow_array::{Array, BinaryViewArray};
+use parking_lot::{Condvar, Mutex};
+use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
+
+/// A build side as the scheduler tells one from another: its rows, the bytes of its geometries, and the
+/// addresses of their buffers (the same table gives the same buffers to every query)
+pub(crate) type RertBuildKey = (usize, usize, usize);
+
+/// What a join tells the scheduler about itself.
+pub(crate) struct RertJoinRequest {
+    pub(crate) build_key: RertBuildKey,
+    pub(crate) build_bytes: usize,
+    pub(crate) build_rows: usize,
+}
+
+impl RertJoinRequest {
+    pub(crate) fn of(build: &[EvaluatedBatch]) -> Self {
+        let (mut rows, mut bytes, mut addresses) = (0usize, 0usize, 0usize);
+        for batch in build {
+            let array = batch.geom_array.geometry_array();
+            rows += array.len();
+            match array.as_any().downcast_ref::<BinaryViewArray>() {
+                Some(views) => {
+                    bytes += views.total_buffer_bytes_used();
+                    for buffer in views.data_buffers() {
+                        addresses ^= buffer.as_ptr() as usize;
+                    }
+                }
+                None => bytes += array.get_buffer_memory_size(),
+            }
+        }
+        Self {
+            build_key: (rows, bytes, addresses),
+            build_bytes: bytes,
+            build_rows: rows,
+        }
+    }
+}
+
+struct State {
+    budget: budget::Budget,
+    estimate: estimate::Estimate,
+    placement: placement::Placement,
+    queue: queue::Queue,
+    next_join: u64,
+}
+
+pub(crate) struct RertScheduler {
+    state: Mutex<State>,
+    /// a join has ended, or an index has been built
+    changed: Condvar,
+    started: Instant,
+    max_wait: Duration,
+    log: bool,
+    record: Option<Mutex<File>>,
+}
+
+fn env_number(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+static GLOBAL: LazyLock<Option<RertScheduler>> = LazyLock::new(|| {
+    if env_number("RERT_SCHEDULER", 0) == 0 {
+        return None;
+    }
+    let contexts = sedona_libgpuspatial::rert_cuda_contexts().max(1);
+    let record = std::env::var("RERT_CUDA_CONTEXT_STATS").ok().and_then(|dir| {
+        let mut file = File::create(format!("{dir}/scheduler_joins.csv")).ok()?;
+        writeln!(
+            file,
+            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms"
+        )
+        .ok()?;
+        Some(Mutex::new(file))
+    });
+    Some(RertScheduler {
+        state: Mutex::new(State {
+            budget: budget::Budget::new(),
+            estimate: estimate::Estimate::new(),
+            placement: placement::Placement::new(contexts),
+            queue: queue::Queue::new(),
+            next_join: 1,
+        }),
+        changed: Condvar::new(),
+        started: Instant::now(),
+        max_wait: Duration::from_millis(env_number("RERT_SCHEDULER_MAX_WAIT_MS", 20000)),
+        log: std::env::var_os("RERT_SCHEDULER_LOG").is_some(),
+        record,
+    })
+});
+
+impl RertScheduler {
+    /// The scheduler of the process; None without RERT_SCHEDULER.
+    pub(crate) fn global() -> Option<&'static RertScheduler> {
+        GLOBAL.as_ref()
+    }
+
+    /// Admission of a join: returns when the join may start, with its CUDA context.
+    pub(crate) fn admit(&'static self, request: RertJoinRequest) -> RertJoinTicket {
+        let arrived = Instant::now();
+        let mut state = self.state.lock();
+        let turn = state.queue.arrive();
+        let (context, builds, estimate) = loop {
+            let overdue = arrived.elapsed() >= self.max_wait;
+            let mut place = state
+                .placement
+                .choose(&request.build_key, request.build_bytes);
+            if place.is_none() && overdue {
+                place = Some((state.placement.least_busy(), true));
+            }
+            let mut ready = false;
+            if let Some((context, builds)) = place {
+                let estimate = state.estimate.of(&request, builds);
+                let running = state.placement.running_joins();
+                ready = state.budget.fits(estimate, running);
+                if overdue || (ready && state.queue.may_pass(turn)) {
+                    break (context, builds, estimate);
+                }
+            }
+            state.queue.set_ready(turn, ready);
+            self.changed
+                .wait_for(&mut state, Duration::from_millis(50));
+        };
+        state.queue.leave(turn);
+        state.budget.reserve(estimate);
+        state
+            .placement
+            .admitted(&request.build_key, context, builds);
+        let join = state.next_join;
+        state.next_join += 1;
+        drop(state);
+        // those behind in the queue may go now
+        self.changed.notify_all();
+        sedona_libgpuspatial::rert_join_begin(join);
+        let waited = arrived.elapsed();
+        if self.log {
+            eprintln!(
+                "rert_scheduler: build side {} rows, {:.2} MB -> context {context}, {}, {:.0} MB estimated, waited {} ms",
+                request.build_rows,
+                request.build_bytes as f64 / 1048576.0,
+                if builds { "builds" } else { "finds" },
+                estimate as f64 / 1048576.0,
+                waited.as_millis()
+            );
+        }
+        RertJoinTicket {
+            scheduler: self,
+            join,
+            context,
+            build_key: request.build_key,
+            build_bytes: request.build_bytes,
+            estimate,
+            built: AtomicBool::new(builds),
+            waited,
+            admitted: Instant::now(),
+        }
+    }
+}
+
+/// A join's admission.  Dropping it ends the join for the scheduler: its memory budget goes back and the joins
+/// that wait are woken.
+pub(crate) struct RertJoinTicket {
+    scheduler: &'static RertScheduler,
+    join: u64,
+    context: usize,
+    build_key: RertBuildKey,
+    build_bytes: usize,
+    estimate: u64,
+    built: AtomicBool,
+    waited: Duration,
+    admitted: Instant,
+}
+
+impl RertJoinTicket {
+    /// The CUDA context the join's GPU work runs in.
+    pub(crate) fn context(&self) -> usize {
+        self.context
+    }
+
+    /// The calling thread works for this join until the guard is dropped: the device memory it takes is counted
+    /// as the join's.
+    pub(crate) fn enter(&self) -> RertJoinGuard {
+        sedona_libgpuspatial::rert_join_enter(self.join);
+        RertJoinGuard(())
+    }
+
+    /// The join found its index in the cache of its context.
+    pub(crate) fn found_index(&self) {
+        self.built.store(false, Ordering::Relaxed);
+        self.settle(true);
+    }
+
+    /// The join has built its index; `kept`: the cache of its context keeps it for the joins to come.
+    pub(crate) fn built_index(&self, kept: bool) {
+        self.built.store(true, Ordering::Relaxed);
+        self.settle(kept);
+    }
+
+    fn settle(&self, resident: bool) {
+        let mut state = self.scheduler.state.lock();
+        state
+            .placement
+            .settled(&self.build_key, self.context, resident);
+        drop(state);
+        self.scheduler.changed.notify_all();
+    }
+}
+
+impl Drop for RertJoinTicket {
+    fn drop(&mut self) {
+        let (peak, left) = sedona_libgpuspatial::rert_join_end(self.join);
+        let built = self.built.load(Ordering::Relaxed);
+        let mut state = self.scheduler.state.lock();
+        state.budget.release(self.estimate);
+        state.placement.finished(&self.build_key, self.context);
+        state.estimate.learn(&self.build_key, built, peak);
+        drop(state);
+        self.scheduler.changed.notify_all();
+        if let Some(record) = &self.scheduler.record {
+            let mb = |bytes: u64| bytes as f64 / 1048576.0;
+            let _ = writeln!(
+                record.lock(),
+                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{}",
+                (self.admitted - self.scheduler.started).as_millis(),
+                self.context,
+                mb(self.build_bytes as u64),
+                built as u8,
+                mb(self.estimate),
+                mb(peak),
+                mb(left),
+                self.waited.as_millis(),
+                self.admitted.elapsed().as_millis()
+            );
+        }
+    }
+}
+
+/// See [RertJoinTicket::enter].
+pub(crate) struct RertJoinGuard(());
+
+impl Drop for RertJoinGuard {
+    fn drop(&mut self) {
+        sedona_libgpuspatial::rert_join_enter(0);
+    }
+}

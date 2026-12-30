@@ -159,7 +159,17 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
             )?));
         }
         // ReRT-Mux: RERT_CUDA_CONTEXTS, the CUDA context this join's GPU work runs in (rert_cuda_context.rs)
-        let rert_cuda_context = crate::rert_cuda_context::pick(&self.indexed_batches);
+        // ReRT-Mux: RERT_SCHEDULER, admission of this join (rert_scheduler); it may wait here
+        let rert_ticket = crate::rert_scheduler::RertScheduler::global().map(|scheduler| {
+            scheduler.admit(crate::rert_scheduler::RertJoinRequest::of(
+                &self.indexed_batches,
+            ))
+        });
+        let _rert_join = rert_ticket.as_ref().map(|ticket| ticket.enter());
+        let rert_cuda_context = match &rert_ticket {
+            Some(ticket) => ticket.context(),
+            None => crate::rert_cuda_context::pick(&self.indexed_batches),
+        };
         sedona_libgpuspatial::rert_set_cuda_context(rert_cuda_context);
         // ReRT-Mux: with gpu.rert_cache_index_reuse_index, what an earlier query built for these geometries
         let rert_build_side = if self.gpu_options.rert_cache_index_reuse_index {
@@ -182,7 +192,11 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
             rert_build_side.as_ref().and_then(|side| side.lookup())
         {
             let visited_build_side = self.build_visited_bitmaps()?;
+            if let Some(ticket) = &rert_ticket {
+                ticket.found_index();
+            }
             return Ok(Arc::new(GPUSpatialIndex {
+                rert_ticket,
                 schema: self.schema.clone(),
                 index,
                 refiner,
@@ -286,11 +300,16 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         let visited_build_side = self.build_visited_bitmaps()?;
         // ReRT-Mux: keep what was built (only with gpu.rert_cache_index_reuse_index)
         let (index, refiner) = (Arc::new(index), Arc::new(refiner));
+        let rert_kept = rert_build_side.is_some();
         if let Some(side) = rert_build_side {
             side.store(&index, &refiner);
         }
+        if let Some(ticket) = &rert_ticket {
+            ticket.built_index(rert_kept);
+        }
         // Build index for rectangle queries
         Ok(Arc::new(GPUSpatialIndex {
+            rert_ticket,
             schema: self.schema.clone(),
             index,
             refiner,

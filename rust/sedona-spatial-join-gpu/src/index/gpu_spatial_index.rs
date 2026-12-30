@@ -38,6 +38,8 @@ use std::sync::Arc;
 use wkb::reader::Wkb;
 
 pub struct GPUSpatialIndex {
+    /// ReRT-Mux: RERT_SCHEDULER, this join's admission (rert_scheduler); the join is over when it is dropped
+    pub(crate) rert_ticket: Option<crate::rert_scheduler::RertJoinTicket>,
     pub(crate) schema: SchemaRef,
     /// GPU spatial index for performing GPU-accelerated filtering
     pub(crate) index: Arc<GpuSpatialIndex>,
@@ -75,6 +77,7 @@ impl GPUSpatialIndex {
         };
 
         Ok(Self {
+            rert_ticket: None,
             schema,
             spatial_predicate,
             index: Arc::new(
@@ -178,6 +181,8 @@ impl SpatialIndex for GPUSpatialIndex {
             ));
         }
         let index = &self.index.as_ref();
+        // ReRT-Mux: the device memory this thread takes from here on is this join's (rert_scheduler)
+        let _rert_join = self.rert_ticket.as_ref().map(|ticket| ticket.enter());
 
         // ReRT-Mux: an undecoded batch of points is probed with its WKB (gpu.rert_gpu_decode_point_wkb)
         let rert_pairs = crate::rert_gpu_decode_point_wkb::probe(
