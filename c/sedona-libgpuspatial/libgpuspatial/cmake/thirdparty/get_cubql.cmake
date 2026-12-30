@@ -17,12 +17,10 @@
 
 # ReRT-Mux: cuBQL (a header-only BVH library for CUDA), for RERT_SM_TRAVERSAL (index/rert_sm_index.cuh).
 include(FetchContent)
+# Headers only: SOURCE_SUBDIR names a directory without a CMakeLists.txt, so cuBQL's own targets are not added.
 FetchContent_Declare(cubql
                      GIT_REPOSITORY https://github.com/ingowald/cuBQL.git
-                     GIT_TAG d2e62a39b83c1b8ca72c266703fdc0dfdcb67952)
-FetchContent_GetProperties(cubql)
-if(NOT cubql_POPULATED)
-  # Headers only: do not add cuBQL's own targets.
-  FetchContent_Populate(cubql)
-endif()
+                     GIT_TAG d2e62a39b83c1b8ca72c266703fdc0dfdcb67952
+                     SOURCE_SUBDIR rert-headers-only)
+FetchContent_MakeAvailable(cubql)
 set(RERT_CUBQL_INCLUDE_DIR ${cubql_SOURCE_DIR})
