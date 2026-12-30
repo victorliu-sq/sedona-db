@@ -38,6 +38,8 @@
 #include <cuBQL/builder/cuda.h>
 #include <cuBQL/traversal/fixedBoxQuery.h>
 
+#include <type_traits>
+
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
@@ -80,7 +82,8 @@ __host__ __device__ inline cuBQL::box3f SmBox(const BOX_T& b) {
   }
   r.lower = cuBQL::vec3f(0.f, 0.f, 0.f);
   r.upper = cuBQL::vec3f(0.f, 0.f, 0.f);
-  for (int dim = 0; dim < BOX_T::n_dim; dim++) {
+  constexpr int n_dim = std::decay_t<decltype(b.get_max())>::n_dim;  // the box's point type
+  for (int dim = 0; dim < n_dim; dim++) {
     r.lower[dim] = static_cast<float>(b.get_min(dim));
     r.upper[dim] = static_cast<float>(b.get_max(dim));
   }
