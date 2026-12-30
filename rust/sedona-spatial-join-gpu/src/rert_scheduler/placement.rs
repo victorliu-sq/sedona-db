@@ -30,7 +30,7 @@
 //! A build side of RERT_SCHEDULER_HEAVY_MB megabytes of geometry or more (16 unless set) is kept in at most
 //! RERT_SCHEDULER_HEAVY_COPIES contexts (2 unless set); a smaller one in every context.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::RertBuildKey;
 
@@ -41,6 +41,9 @@ pub(super) struct Placement {
     resident: HashMap<RertBuildKey, Vec<usize>>,
     /// build side -> the contexts in which a join is building it
     building: HashMap<RertBuildKey, Vec<usize>>,
+    /// build sides whose index a join built and the cache did not keep (the cache cannot tell their geometries
+    /// apart, e.g. the same geometry in two rows): every join builds its own, so none waits for another's
+    unkept: HashSet<RertBuildKey>,
     heavy_bytes: usize,
     heavy_copies: usize,
 }
@@ -51,6 +54,7 @@ impl Placement {
             running: vec![0; contexts],
             resident: HashMap::new(),
             building: HashMap::new(),
+            unkept: HashSet::new(),
             heavy_bytes: (super::env_number("RERT_SCHEDULER_HEAVY_MB", 16) as usize) << 20,
             heavy_copies: (super::env_number("RERT_SCHEDULER_HEAVY_COPIES", 2) as usize).max(1),
         }
@@ -111,8 +115,15 @@ impl Placement {
     }
 
     /// The join in `context` has its index: `resident` says whether the cache of the context holds it now.
+    pub(super) fn never_kept(&self, key: &RertBuildKey) -> bool {
+        self.unkept.contains(key)
+    }
+
     pub(super) fn settled(&mut self, key: &RertBuildKey, context: usize, resident: bool) {
         self.forget_building(key, context);
+        if !resident {
+            self.unkept.insert(*key);
+        }
         let holders = self.resident.entry(*key).or_default();
         if resident && !holders.contains(&context) {
             holders.push(context);

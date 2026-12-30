@@ -181,10 +181,13 @@ impl RertScheduler {
         let turn = state.queue.arrive();
         // what the join waited for, ms: another join's build of its build side, memory, an earlier join's turn
         let mut waited_for = [0u64; 3];
-        let (context, builds, estimate) = loop {
+        let (context, builds, estimate, recurring) = loop {
             let looked = Instant::now();
+            // a build side the cache does not keep is built by every join: nothing to find, nothing to wait for
+            let recurring =
+                request.recurring && !state.placement.never_kept(&request.build_key);
             let overdue = arrived.elapsed() >= self.max_wait;
-            let mut place = if request.recurring {
+            let mut place = if recurring {
                 state
                     .placement
                     .choose(&request.build_key, request.build_bytes)
@@ -202,7 +205,7 @@ impl RertScheduler {
                 let running = state.placement.running_joins();
                 ready = state.budget.fits(estimate, running);
                 if overdue || (ready && state.queue.may_pass(turn)) {
-                    break (context, builds, estimate);
+                    break (context, builds, estimate, recurring);
                 }
                 cause = if ready { 2 } else { 1 };
             }
@@ -217,7 +220,7 @@ impl RertScheduler {
         state.budget.reserve(estimate);
         state
             .placement
-            .admitted(&request.build_key, context, builds && request.recurring);
+            .admitted(&request.build_key, context, builds && recurring);
         let join = state.next_join;
         state.next_join += 1;
         drop(state);
@@ -241,7 +244,7 @@ impl RertScheduler {
             context,
             build_key: request.build_key,
             build_bytes: request.build_bytes,
-            recurring: request.recurring,
+            recurring,
             estimate,
             built: AtomicBool::new(builds),
             waited,
