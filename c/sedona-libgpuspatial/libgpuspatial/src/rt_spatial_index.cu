@@ -19,6 +19,7 @@
 #include "gpuspatial/index/rert_point_wkb.cuh"  // ReRT-Mux
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_optix_contexts.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
 #include "gpuspatial/rt/launch_parameters.cuh"
 #include "gpuspatial/utils/launcher.hpp"
@@ -346,9 +347,13 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
     aabbs = std::move(detail::ComputeAABBs(stream, ArrayView<box_t>(rects_)));
   }
 
-  handle_ = config_.rt_engine->BuildAccelCustom(stream.get(), ArrayView<OptixAabb>(aabbs),
-                                                bvh_buffer_, config_.prefer_fast_build,
-                                                config_.compact);
+  {
+    rert::OptixHomeScope rert_home;  // ReRT-Mux: RERT_OPTIX_CONTEXTS, every context copies this BVH
+    handle_ = config_.rt_engine->BuildAccelCustom(stream.get(), ArrayView<OptixAabb>(aabbs),
+                                                  bvh_buffer_, config_.prefer_fast_build,
+                                                  config_.compact);
+    config_.rt_engine->RertForgetHandle(handle_);
+  }
   stream.sync();
   GPUSPATIAL_LOG_INFO(
       "RTSpatialIndex %p (Free %zu MB), FinishBuilding Index on %s, Total geoms: %zu",
@@ -537,7 +542,8 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildPoint(SpatialIndexContext& ctx,
 
   launch_params.rects = ArrayView<box_t>(rects_);
   launch_params.points = points;
-  launch_params.handle = handle_;
+  launch_params.handle =
+      config_.rt_engine->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
 
   uint32_t dim_x = std::min(OPTIX_MAX_RAYS, points.size());
 
@@ -621,7 +627,8 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildBox(SpatialIndexContext& ctx,
 
   launch_params.rects = ArrayView<box_t>(rects_);
   launch_params.points = points;
-  launch_params.handle = handle_;
+  launch_params.handle =
+      config_.rt_engine->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
   if (counting) {
     launch_params.count = ctx.counter->data();
   } else {
@@ -693,7 +700,8 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::prepareLaunchParamsBoxQuery(
   launch_params.rects2 = probe_rects;
 
   if (forward) {
-    launch_params.handle = handle_;
+    launch_params.handle =
+      config_.rt_engine->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
     ctx.shader_id = GetBoxQueryForwardShaderId<point_t>();
   } else {
     launch_params.handle = ctx.handle;

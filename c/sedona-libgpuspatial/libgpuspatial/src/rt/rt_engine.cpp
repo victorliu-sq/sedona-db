@@ -20,6 +20,7 @@
 #include "gpuspatial/utils/logger.hpp"
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_optix_contexts.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_three_pass.hpp"  // ReRT-Mux
 #include "gpuspatial/utils/markers.hpp"
 
@@ -38,6 +39,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -131,6 +135,47 @@ void RTEngine::Init(const RTConfig& config) {
   createPipeline(config);
   buildSBT(config);
   initialized_ = true;
+  // ReRT-Mux: RERT_OPTIX_CONTEXTS, the other contexts
+  rert_children_.clear();
+  if (!rert_child_) {
+    for (int slot = 1; slot < rert::OptixContexts(); slot++) {
+      rert_children_.emplace_back(new RTEngine());
+      rert_children_.back()->rert_child_ = true;
+      rert_children_.back()->Init(config);
+    }
+  }
+}
+
+// ReRT-Mux: RERT_OPTIX_CONTEXTS
+OptixTraversableHandle RTEngine::RertHandleInSlot(
+    OptixTraversableHandle home, const rmm::device_buffer& home_buffer) const {
+  const int slot = rert_children_.empty() ? 0 : rert::OptixSlot::Current();
+  if (slot == 0) return home;
+  std::lock_guard<std::mutex> lock(rert_copies_mutex_);
+  auto found = rert_copies_.find({home, slot});
+  if (found != rert_copies_.end()) return found->second.first;
+  OptixDeviceContext target = rert_children_[slot - 1]->optix_context_;
+  OptixRelocationInfo info = {};
+  OPTIX_CHECK(optixAccelGetRelocationInfo(optix_context_, home, &info));
+  int compatible = 0;
+  OPTIX_CHECK(optixCheckRelocationCompatibility(target, &info, &compatible));
+  if (!compatible) throw std::runtime_error("RERT_OPTIX_CONTEXTS: a BVH cannot be relocated to another context");
+  auto copy = std::make_unique<rmm::device_buffer>(home_buffer.size(), rmm::cuda_stream_default);
+  CUDA_CHECK(cudaMemcpy(copy->data(), home_buffer.data(), home_buffer.size(), cudaMemcpyDeviceToDevice));
+  OptixTraversableHandle handle = 0;
+  OPTIX_CHECK(optixAccelRelocate(target, nullptr, &info, nullptr, 0,
+                                 reinterpret_cast<CUdeviceptr>(copy->data()), copy->size(), &handle));
+  CUDA_CHECK(cudaStreamSynchronize(nullptr));
+  rert_copies_[{home, slot}] = {handle, std::move(copy)};
+  return handle;
+}
+
+void RTEngine::RertForgetHandle(OptixTraversableHandle home) const {
+  if (rert_children_.empty()) return;
+  std::lock_guard<std::mutex> lock(rert_copies_mutex_);
+  for (auto it = rert_copies_.begin(); it != rert_copies_.end();) {
+    it = it->first.first == home ? rert_copies_.erase(it) : std::next(it);
+  }
 }
 
 OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
@@ -138,6 +183,14 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
                                                   rmm::device_buffer& out_buf,
                                                   bool prefer_fast_build,
                                                   bool compact) const {
+  // ReRT-Mux: RERT_OPTIX_CONTEXTS, in the context of the calling thread
+  if (!rert_children_.empty()) {
+    const int slot = rert::OptixSlot::Current();
+    if (slot > 0) {
+      return rert_children_[slot - 1]->BuildAccelCustom(cuda_stream, aabbs, out_buf,
+                                                        prefer_fast_build, compact);
+    }
+  }
   // ReRT-Mux: the kernels started inside this range are the BVH build (see rert:optix_launch)
   Instrument::Range rert_range("rert:optix_build");
   OptixTraversableHandle traversable;
@@ -225,6 +278,14 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
 
 void RTEngine::Render(cudaStream_t cuda_stream, const std::string& id, dim3 dim,
                       const ArrayView<char>& params) const {
+  // ReRT-Mux: RERT_OPTIX_CONTEXTS, in the context of the calling thread
+  if (!rert_children_.empty()) {
+    const int slot = rert::OptixSlot::Current();
+    if (slot > 0) {
+      rert_children_[slot - 1]->Render(cuda_stream, id, dim, params);
+      return;
+    }
+  }
   // ReRT-Mux: the profiler does not name OptiX calls; the kernels started inside this range are the launch
   // (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:optix_launch");
@@ -538,6 +599,8 @@ std::vector<char> RTEngine::readData(const std::string& filename) {
 }
 
 void RTEngine::releaseOptixResources() {
+  rert_copies_.clear();  // ReRT-Mux
+  rert_children_.clear();  // ReRT-Mux
   GPUSPATIAL_LOG_INFO("Release OptiX resources");
   for (auto& [id, res] : resources_) {
     OPTIX_CHECK(optixPipelineDestroy(res.pipeline));

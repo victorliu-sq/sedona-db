@@ -374,7 +374,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     rmm::device_uvector<INDEX_T> uniq_part_begins(0, stream);
 
     // ReRT-Mux: the shared BVH, or one built from this batch's candidates
-    auto handle = rert_shared ? rert_shared->handle :
+    auto handle = rert_shared ? rt_engine_->RertHandleInSlot(rert_shared->handle, rert_shared->bvh_buffer) :
         BuildBVH(stream, multi_poly_array, ArrayView<INDEX_T>(uniq_multi_poly_ids),
                  config_.segs_per_aabb, bvh_buffer, aabb_multi_poly_ids, aabb_part_ids,
                  aabb_ring_ids, aabb_vertex_offsets, uniq_part_begins);

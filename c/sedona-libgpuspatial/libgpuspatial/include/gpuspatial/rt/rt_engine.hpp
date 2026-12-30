@@ -19,6 +19,7 @@
 #include "gpuspatial/utils/array_view.hpp"
 
 #include "rmm/cuda_stream.hpp"
+#include "rmm/device_buffer.hpp"  // ReRT-Mux
 #include "rmm/device_uvector.hpp"
 
 #include <optix_host.h>
@@ -27,6 +28,9 @@
 #include <thrust/device_vector.h>
 
 #include <map>
+#include <memory>  // ReRT-Mux
+#include <mutex>  // ReRT-Mux
+#include <utility>  // ReRT-Mux
 #include <string>
 #include <vector>
 
@@ -181,6 +185,13 @@ class RTEngine {
   size_t EstimateMemoryUsageForAABB(size_t num_aabbs, bool prefer_fast_build,
                                     bool compact) const;
 
+  // ReRT-Mux: RERT_OPTIX_CONTEXTS (rert_optix_contexts.hpp).  A BVH built in context 0, as the calling thread's
+  // context must trace it: the handle itself in context 0, the handle of a copy in another context.
+  OptixTraversableHandle RertHandleInSlot(OptixTraversableHandle home,
+                                          const rmm::device_buffer& home_buffer) const;
+  // ReRT-Mux: a new BVH got this handle in context 0: drop the copies of whatever had the handle before.
+  void RertForgetHandle(OptixTraversableHandle home) const;
+
  private:
   void initOptix(const RTConfig& config);
   void createContext();
@@ -201,6 +212,13 @@ class RTEngine {
   OptixPipelineLinkOptions pipeline_link_options_ = {};
   std::map<std::string, OptixResources> resources_;
   bool initialized_;
+  // ReRT-Mux: RERT_OPTIX_CONTEXTS, the contexts 1 .. K-1 (each a whole engine) and the copies of context 0's BVHs
+  std::vector<std::unique_ptr<RTEngine>> rert_children_;
+  bool rert_child_ = false;
+  mutable std::mutex rert_copies_mutex_;
+  mutable std::map<std::pair<OptixTraversableHandle, int>,
+                   std::pair<OptixTraversableHandle, std::unique_ptr<rmm::device_buffer>>>
+      rert_copies_;
 };
 
 }  // namespace gpuspatial
