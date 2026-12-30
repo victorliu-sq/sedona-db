@@ -24,6 +24,10 @@
 // waits until that room is empty, at most <microseconds>; while a thread waits, no thread enters the ordinary
 // room.  All waiting OptiX calls then run together, undisturbed, and the threads go back to the ordinary room.
 // Unset or 0: the gate does nothing.
+//
+// RERT_OPTIX_HOLD_STATS=1 (a measurement, separate from the gate): every OptiX call runs under one mutex of this
+// file and is timed, so that the time is the call alone and not the wait for OptiX's own lock; at exit, the
+// number of calls and the time they held the mutex, for launches and for builds.
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -62,13 +66,23 @@ class LaunchGate {
   // In the OptiX room for its lifetime; a thread that is in the ordinary room leaves it for that time.
   class OptixScope {
    public:
-    OptixScope() : was_ordinary_(Get().enabled() && depth() > 0) {
+    explicit OptixScope(bool build = false) : was_ordinary_(Get().enabled() && depth() > 0), build_(build) {
+      if (Get().hold_stats_) {
+        Get().hold_mutex_.lock();
+        entered_ = clock::now();
+      }
       if (!Get().enabled()) return;
       if (was_ordinary_) Get().LeaveOrdinary();
       Get().EnterOptix();
       entered_ = clock::now();
     }
     ~OptixScope() {
+      if (Get().hold_stats_) {
+        const long long ns = since(entered_);
+        (build_ ? Get().hold_build_ns_ : Get().hold_launch_ns_) += ns;
+        (build_ ? Get().hold_builds_ : Get().hold_launches_)++;
+        Get().hold_mutex_.unlock();
+      }
       if (!Get().enabled()) return;
       if (Get().stats_) Get().optix_in_ns_ += since(entered_);
       Get().LeaveOptix();
@@ -79,6 +93,7 @@ class LaunchGate {
 
    private:
     bool was_ordinary_;
+    bool build_;
     std::chrono::steady_clock::time_point entered_;
   };
 
@@ -88,8 +103,18 @@ class LaunchGate {
     max_wait_us_ = v != nullptr ? std::atol(v) : 0;
     const char* s = std::getenv("RERT_LAUNCH_GATE_STATS");
     stats_ = s != nullptr && s[0] == '1';
+    const char* h = std::getenv("RERT_OPTIX_HOLD_STATS");
+    hold_stats_ = h != nullptr && h[0] == '1';
+    start_ = clock::now();
   }
   ~LaunchGate() {
+    if (hold_stats_) {
+      std::fprintf(stderr,
+                   "rert_optix_hold: process lived %.1f s; launches %llu held %.1f ms; builds %llu held %.1f ms\n",
+                   since(start_) / 1e9, static_cast<unsigned long long>(hold_launches_.load()),
+                   hold_launch_ns_.load() / 1e6, static_cast<unsigned long long>(hold_builds_.load()),
+                   hold_build_ns_.load() / 1e6);
+    }
     if (enabled() && stats_) {
       std::fprintf(stderr,
                    "rert_launch_gate: optix calls %llu, of them entered after the wait limit %llu, "
@@ -136,6 +161,11 @@ class LaunchGate {
   }
 
   long max_wait_us_ = 0;
+  bool hold_stats_ = false;
+  std::mutex hold_mutex_;
+  clock::time_point start_;
+  std::atomic<unsigned long long> hold_launches_{0}, hold_builds_{0};
+  std::atomic<long long> hold_launch_ns_{0}, hold_build_ns_{0};
   bool stats_ = false;
   std::mutex mutex_;
   std::condition_variable changed_;

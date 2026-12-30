@@ -193,7 +193,7 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
     emitDesc.result = reinterpret_cast<CUdeviceptr>(compacted_size.data());
 
     {
-      rert::LaunchGate::OptixScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
+      rert::LaunchGate::OptixScope rert_gate(true);  // ReRT-Mux: RERT_LAUNCH_GATE
       OPTIX_CHECK(optixAccelBuild(optix_context_, cuda_stream, &accelOptions, &build_input,
                                   1, reinterpret_cast<CUdeviceptr>(temp_buf.data()),
                                   blas_buffer_sizes.tempSizeInBytes,
@@ -205,14 +205,14 @@ OptixTraversableHandle RTEngine::BuildAccelCustom(cudaStream_t cuda_stream,
     out_buf.resize(size, cuda_stream);
     // ReRT-Mux: a = boxes, b = the BVH after compaction; scratch, uncompacted and compacted BVH are all held here
     RertMemoryLedger("bvh.compacted", "at", num_prims, size);
-    rert::LaunchGate::OptixScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
+    rert::LaunchGate::OptixScope rert_gate(true);  // ReRT-Mux: RERT_LAUNCH_GATE
     OPTIX_CHECK(optixAccelCompact(optix_context_, cuda_stream, traversable,
                                   reinterpret_cast<CUdeviceptr>(out_buf.data()),
                                   out_buf.size(), &traversable));
   } else {
     out_buf.resize(blas_buffer_sizes.outputSizeInBytes, cuda_stream);
 
-    rert::LaunchGate::OptixScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
+    rert::LaunchGate::OptixScope rert_gate(true);  // ReRT-Mux: RERT_LAUNCH_GATE
     OPTIX_CHECK(optixAccelBuild(
         optix_context_, cuda_stream, &accelOptions, &build_input, 1,
         reinterpret_cast<CUdeviceptr>(temp_buf.data()), blas_buffer_sizes.tempSizeInBytes,
