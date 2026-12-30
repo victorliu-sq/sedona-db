@@ -21,6 +21,7 @@
 #include "gpuspatial/rt/rt_engine.hpp"
 #include "gpuspatial/utils/queue.hpp"
 
+#include "gpuspatial/rt/rert_shared_device_data.hpp"  // ReRT-Mux
 #include "rmm/cuda_stream_pool.hpp"
 #include "rmm/cuda_stream_view.hpp"
 #include "rmm/device_uvector.hpp"
@@ -85,6 +86,16 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
  private:
   RTSpatialIndexConfig config_;
   std::unique_ptr<rmm::cuda_stream_pool> stream_pool_;
+  // ReRT-Mux: RERT_SHARED_DEVICE_DATA (rt/rert_shared_device_data.hpp): the engine and a stream of the CUDA context
+  // the call runs in; off: this object's own
+  RTEngine* rert_engine() const {
+    return config_.rert_engines.empty()
+               ? config_.rt_engine.get()
+               : config_.rert_engines[rert::CudaContexts::ThreadSlot()].get();
+  }
+  rmm::cuda_stream_view rert_stream() const {
+    return config_.rert_engines.empty() ? stream_pool_->get_stream() : rert::SharedStream();
+  }
   bool indexing_points_;
   // The rectangles being indexed or the MBRs of grouped points
   rmm::device_uvector<box_t> rects_{0, rmm::cuda_stream_default};

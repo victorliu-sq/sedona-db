@@ -349,10 +349,10 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
 
   {
     rert::OptixHomeScope rert_home;  // ReRT-Mux: RERT_OPTIX_CONTEXTS, every context copies this BVH
-    handle_ = config_.rt_engine->BuildAccelCustom(stream.get(), ArrayView<OptixAabb>(aabbs),
+    handle_ = rert_engine()->BuildAccelCustom(stream.get(), ArrayView<OptixAabb>(aabbs),
                                                   bvh_buffer_, config_.prefer_fast_build,
                                                   config_.compact);
-    config_.rt_engine->RertForgetHandle(handle_);
+    rert_engine()->RertForgetHandle(handle_);
   }
   stream.sync();
   GPUSPATIAL_LOG_INFO(
@@ -377,7 +377,7 @@ bool RTSpatialIndex<SCALAR_T, N_DIM>::RertProbePointWkb(
     const uint8_t* const* runs, const uint32_t* run_points, uint32_t n_runs,
     std::vector<uint32_t>* build_indices, std::vector<uint32_t>* probe_indices) {
   rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
-  auto stream = stream_pool_->get_stream();
+  auto stream = rert_stream();
   rmm::device_uvector<point_t> points{0, stream};
   {
     Instrument::Range rert_range("rert:decode_point_wkb");
@@ -411,7 +411,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
   Stopwatch sw(true);
 #endif
   SpatialIndexContext ctx;
-  auto stream = stream_pool_->get_stream();
+  auto stream = rert_stream();
   // ReRT-Mux: query points already on the device (RertProbePointWkb): no rectangles
   auto* rert_points = static_cast<rmm::device_uvector<point_t>*>(rert_probe_points);
   rmm::device_uvector<box_t> d_rects(rert_points != nullptr ? 0 : n_rects, stream);
@@ -446,7 +446,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
     thrust::transform(
         rmm::exec_policy_nosync(stream), d_rects.begin(), d_rects.end(), aabbs.begin(),
         [] __device__(const box_t& mbr) -> OptixAabb { return mbr.ToOptixAabb(); });
-    ctx.handle = config_.rt_engine->BuildAccelCustom(
+    ctx.handle = rert_engine()->BuildAccelCustom(
         stream.get(), ArrayView<OptixAabb>(aabbs), ctx.bvh_buffer,
         config_.prefer_fast_build, config_.compact);
   }
@@ -543,7 +543,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildPoint(SpatialIndexContext& ctx,
   launch_params.rects = ArrayView<box_t>(rects_);
   launch_params.points = points;
   launch_params.handle =
-      config_.rt_engine->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
+      rert_engine()->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
 
   uint32_t dim_x = std::min(OPTIX_MAX_RAYS, points.size());
 
@@ -628,7 +628,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildBox(SpatialIndexContext& ctx,
   launch_params.rects = ArrayView<box_t>(rects_);
   launch_params.points = points;
   launch_params.handle =
-      config_.rt_engine->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
+      rert_engine()->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
   if (counting) {
     launch_params.count = ctx.counter->data();
   } else {
@@ -701,7 +701,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::prepareLaunchParamsBoxQuery(
 
   if (forward) {
     launch_params.handle =
-      config_.rt_engine->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
+      rert_engine()->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
     ctx.shader_id = GetBoxQueryForwardShaderId<point_t>();
   } else {
     launch_params.handle = ctx.handle;
@@ -728,7 +728,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::filter(SpatialIndexContext& ctx,
   Stopwatch sw(true);
 #endif
   if (dim_x > 0) {
-    config_.rt_engine->Render(ctx.stream, ctx.shader_id, dim3{dim_x, 1, 1},
+    rert_engine()->Render(ctx.stream, ctx.shader_id, dim3{dim_x, 1, 1},
                               ArrayView<char>((char*)ctx.launch_params_buffer.data(),
                                               ctx.launch_params_buffer.size()));
   }

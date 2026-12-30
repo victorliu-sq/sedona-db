@@ -174,7 +174,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   Stopwatch sw(true);
 #endif
   SpatialRefinerContext ctx;
-  ctx.cuda_stream = stream_pool_->get_stream();
+  ctx.cuda_stream = rert_stream();
 
   IndicesMap probe_indices_map;
   rmm::device_uvector<uint32_t> d_probe_indices(len, ctx.cuda_stream);
@@ -240,7 +240,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   sw.start();
 #endif
   RelateEngine<point_t, index_t> relate_engine(&build_geometries_,
-                                               config_.rt_engine.get());
+                                               rert_engine());
   RelateEngine<point_t, index_t>::Config re_config;
 
   re_config.memory_quota = config_.relate_engine_memory_quota / config_.concurrency;
@@ -307,7 +307,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
   if (len == 0) return 0;
   rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   RertMemoryLedgerScope rert_ledger("refiner.refine_pipelined", len);  // ReRT-Mux: a = candidate pairs
-  auto main_stream = stream_pool_->get_stream();
+  auto main_stream = rert_stream();
 
   rmm::device_uvector<uint32_t> d_build_indices(len, main_stream);
   rmm::device_uvector<uint32_t> d_probe_indices(len, main_stream);
@@ -356,7 +356,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
 
   // Engine Setup (Shared across slots)
   RelateEngine<point_t, index_t> relate_engine(&build_geometries_,
-                                               config_.rt_engine.get());
+                                               rert_engine());
   RelateEngine<point_t, index_t>::Config re_config;
   re_config.memory_quota =
       config_.relate_engine_memory_quota / config_.concurrency / NUM_SLOTS;

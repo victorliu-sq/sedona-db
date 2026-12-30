@@ -24,6 +24,9 @@
 //! * Otherwise the context with the fewest running joins among those that hold it.
 //! * Held nowhere and being built in as many contexts as it may be kept in: the join waits for a build to end.
 //!
+//! With RERT_SHARED_DEVICE_DATA a build side is kept once for all contexts: the join takes the context with the
+//! fewest running joins, and builds the index only if no join has built it or is building it.
+//!
 //! A build side of RERT_SCHEDULER_HEAVY_MB megabytes of geometry or more (16 unless set) is kept in at most
 //! RERT_SCHEDULER_HEAVY_COPIES contexts (2 unless set); a smaller one in every context.
 
@@ -68,6 +71,15 @@ impl Placement {
         let empty = Vec::new();
         let resident = self.resident.get(key).unwrap_or(&empty);
         let building = self.building.get(key).unwrap_or(&empty);
+        if super::shared_device_data() {
+            // one copy for all contexts: the context with the fewest running joins; a build side that a join is
+            // building is waited for
+            return match (resident.is_empty(), building.is_empty()) {
+                (false, _) => Some((self.least_busy(), false)),
+                (true, true) => Some((self.least_busy(), true)),
+                (true, false) => None,
+            };
+        }
         let copies = resident.len() + building.len();
         let may_keep = if build_bytes >= self.heavy_bytes {
             self.heavy_copies

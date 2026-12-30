@@ -176,13 +176,19 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
             crate::rert_cache_index_gpu::BuildSide::of(
                 &self.indexed_batches,
                 format!(
-                    "{:?} {} {} {} {} {} {rert_cuda_context}",
+                    "{:?} {} {} {} {} {} {}",
                     self.indexed_batches[0].geom_array.sedona_type(),
                     self.probe_threads_count,
                     self.gpu_options.device_id,
                     self.gpu_options.compress_bvh,
                     self.gpu_options.pipeline_batches,
-                    self.gpu_options.rert_cache_index_reuse_refine_bvh
+                    self.gpu_options.rert_cache_index_reuse_refine_bvh,
+                    // RERT_SHARED_DEVICE_DATA: one copy for every context
+                    if crate::rert_scheduler::shared_device_data() && rert_ticket.is_some() {
+                        0
+                    } else {
+                        rert_cuda_context
+                    }
                 ),
             )
         } else {

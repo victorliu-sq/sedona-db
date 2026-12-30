@@ -115,6 +115,18 @@ pub(crate) struct RertScheduler {
     record: Option<Mutex<File>>,
 }
 
+/// RERT_SHARED_DEVICE_DATA=1 with several CUDA contexts (libgpuspatial rt/rert_shared_device_data.hpp): what an
+/// index holds on the device is kept once and used from every context, so a join may run in any context
+/// whatever context its index was built in.  It needs the scheduler: the ticket tells every thread that works for
+/// a join which context to run in.
+pub(crate) fn shared_device_data() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        env_number("RERT_SHARED_DEVICE_DATA", 0) > 0
+            && sedona_libgpuspatial::rert_cuda_contexts() > 1
+    });
+    *ON
+}
+
 fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -241,9 +253,10 @@ impl RertJoinTicket {
     }
 
     /// The calling thread works for this join until the guard is dropped: the device memory it takes is counted
-    /// as the join's.
+    /// as the join's, and its calls on the join's index run in the join's context (RERT_SHARED_DEVICE_DATA).
     pub(crate) fn enter(&self) -> RertJoinGuard {
         sedona_libgpuspatial::rert_join_enter(self.join);
+        sedona_libgpuspatial::rert_set_cuda_context(self.context);
         RertJoinGuard(())
     }
 

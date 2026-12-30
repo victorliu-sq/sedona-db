@@ -22,7 +22,8 @@
 #include "gpuspatial/refine/rt_spatial_refiner.hpp"
 #include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/mem/rert_elastic_memory.hpp"  // ReRT-Mux
-#include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_cuda_contexts.hpp"
+#include "gpuspatial/rt/rert_shared_device_data.hpp"  // ReRT-Mux  // ReRT-Mux
 #include "gpuspatial/rt/rt_engine.hpp"
 #include "gpuspatial/utils/exception.hpp"
 
@@ -63,6 +64,12 @@ int SafeExecute(GpuSpatialWrapper<T>* wrapper, Func&& func) {
 // -----------------------------------------------------------------------------
 // IMPLEMENTATION
 // -----------------------------------------------------------------------------
+
+// ReRT-Mux: the CUDA context a call on an index or a refiner runs in: the object's own, or with
+// RERT_SHARED_DEVICE_DATA the one the calling thread chose (GpuSpatialRertSetCudaContext)
+static int RertCallSlot(int object_slot) {
+  return gpuspatial::rert::SharedDeviceData() ? gpuspatial::rert::CudaContexts::NextSlot() : object_slot;
+}
 
 struct GpuSpatialRuntimeExporter {
   struct Payload {
@@ -169,6 +176,11 @@ struct GpuSpatialIndexFloat2DExporter {
 
     const int rert_slot = gpuspatial::rert::CudaContexts::NextSlot();  // ReRT-Mux
     index_config.rt_engine = rdata->payload.rert_engine(rert_slot);
+    if (gpuspatial::rert::SharedDeviceData()) {  // ReRT-Mux: every context's engine
+      for (int slot = 0; slot < gpuspatial::rert::CudaContextCount(); slot++) {
+        index_config.rert_engines.push_back(rdata->payload.rert_engine(slot));
+      }
+    }
     index_config.concurrency = config->concurrency;
 
     // Create SpatialIndex may involve GPU operations, set device here
@@ -204,8 +216,8 @@ struct GpuSpatialIndexFloat2DExporter {
   }
 
   static int CPushBuild(self_t* self, const float* buf, uint32_t n_rects) {
-    gpuspatial::rert::CudaContextStats::Call rert_call(
-        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
+    gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data), [&] {
       auto* rects = reinterpret_cast<const spatial_index_t::box_t*>(buf);
       use_index(self).PushBuild(rects, n_rects);
@@ -213,8 +225,8 @@ struct GpuSpatialIndexFloat2DExporter {
   }
 
   static int CFinishBuilding(self_t* self) {
-    gpuspatial::rert::CudaContextStats::Call rert_call(
-        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
+    gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data),
                        [&] { use_index(self).FinishBuilding(); });
   }
@@ -225,8 +237,8 @@ struct GpuSpatialIndexFloat2DExporter {
                                     const uint32_t* probe_indices, uint32_t length,
                                     void* user_data),
                     void* user_data) {
-    gpuspatial::rert::CudaContextStats::Call rert_call(
-        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
+    gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     auto* p_ctx = static_cast<context_t*>(context->private_data);
     // Do not use SafeExecute because this method is thread-safe and we don't want to set
     // last_error for the whole index if one thread encounters an error
@@ -254,8 +266,8 @@ struct GpuSpatialIndexFloat2DExporter {
                                                 const uint32_t* probe_indices,
                                                 uint32_t length, void* user_data),
                                 void* user_data) {
-    gpuspatial::rert::CudaContextStats::Call rert_call(
-        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
+    gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     auto* p_ctx = static_cast<context_t*>(context->private_data);
     try {
       auto& buff = p_ctx->payload;
@@ -311,7 +323,7 @@ struct GpuSpatialIndexFloat2DExporter {
     auto* private_data = static_cast<private_data_t*>(self->private_data);
     auto* r_data = private_data->payload.rdata;
 
-    r_data->payload.rert_use(private_data->payload.rert_slot);  // ReRT-Mux
+    r_data->payload.rert_use(RertCallSlot(private_data->payload.rert_slot));  // ReRT-Mux
     return *(private_data->payload.index);
   }
 };
@@ -344,6 +356,11 @@ struct GpuSpatialRefinerExporter {
 
     const int rert_slot = gpuspatial::rert::CudaContexts::NextSlot();  // ReRT-Mux
     refiner_config.rt_engine = rdata->payload.rert_engine(rert_slot);
+    if (gpuspatial::rert::SharedDeviceData()) {  // ReRT-Mux: every context's engine
+      for (int slot = 0; slot < gpuspatial::rert::CudaContextCount(); slot++) {
+        refiner_config.rert_engines.push_back(rdata->payload.rert_engine(slot));
+      }
+    }
     refiner_config.concurrency = config->concurrency;
     refiner_config.compact = config->compress_bvh;
     refiner_config.pipeline_batches = config->pipeline_batches;
@@ -383,8 +400,8 @@ struct GpuSpatialRefinerExporter {
   }
 
   static int CPushBuild(SedonaSpatialRefiner* self, const ArrowArray* build_array) {
-    gpuspatial::rert::CudaContextStats::Call rert_call(
-        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
+    gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data), [&] {
       auto* private_data = static_cast<private_data_t*>(self->private_data);
       auto* array_view = private_data->payload.build_array_view.get();
@@ -400,8 +417,8 @@ struct GpuSpatialRefinerExporter {
   }
 
   static int CFinishBuilding(SedonaSpatialRefiner* self) {
-    gpuspatial::rert::CudaContextStats::Call rert_call(
-        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
+    gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data),
                        [&] { use_refiner(self).FinishBuilding(); });
   }
@@ -411,8 +428,8 @@ struct GpuSpatialRefinerExporter {
                      SedonaSpatialRelationPredicate predicate, uint32_t* build_indices,
                      uint32_t* probe_indices, uint32_t indices_size,
                      uint32_t* new_indices_size) {
-    gpuspatial::rert::CudaContextStats::Call rert_call(
-        static_cast<private_data_t*>(self->private_data)->payload.rert_slot);  // ReRT-Mux
+    gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     return SafeExecute(static_cast<private_data_t*>(self->private_data), [&] {
       // We need to create a local ArrayView to make sure this method is thread-safe
       ArrowError arrow_error;
@@ -450,7 +467,7 @@ struct GpuSpatialRefinerExporter {
     auto* private_data = static_cast<private_data_t*>(self->private_data);
     auto* r_data = private_data->payload.rdata;
 
-    r_data->payload.rert_use(private_data->payload.rert_slot);  // ReRT-Mux
+    r_data->payload.rert_use(RertCallSlot(private_data->payload.rert_slot));  // ReRT-Mux
     return *(private_data->payload.refiner);
   }
 };

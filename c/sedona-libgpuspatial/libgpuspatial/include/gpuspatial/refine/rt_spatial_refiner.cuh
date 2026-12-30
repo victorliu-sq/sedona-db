@@ -28,6 +28,7 @@
 #include "geoarrow/geoarrow_type.h"
 #include "nanoarrow/nanoarrow.h"
 
+#include "gpuspatial/rt/rert_shared_device_data.hpp"  // ReRT-Mux
 #include "rmm/cuda_stream_pool.hpp"
 #include "rmm/cuda_stream_view.hpp"
 
@@ -100,6 +101,16 @@ class RTSpatialRefiner : public SpatialRefiner {
  private:
   RTSpatialRefinerConfig config_;
   std::unique_ptr<rmm::cuda_stream_pool> stream_pool_;
+  // ReRT-Mux: RERT_SHARED_DEVICE_DATA (rt/rert_shared_device_data.hpp): the engine and a stream of the CUDA context
+  // the call runs in; off: this object's own
+  RTEngine* rert_engine() const {
+    return config_.rert_engines.empty()
+               ? config_.rt_engine.get()
+               : config_.rert_engines[rert::CudaContexts::ThreadSlot()].get();
+  }
+  rmm::cuda_stream_view rert_stream() const {
+    return config_.rert_engines.empty() ? stream_pool_->get_stream() : rert::SharedStream(config_.stack_size_bytes);
+  }
   std::shared_ptr<ThreadPool> thread_pool_;
   std::unique_ptr<ParallelWkbLoader<point_t, index_t>> wkb_loader_;
   dev_geometries_t build_geometries_;

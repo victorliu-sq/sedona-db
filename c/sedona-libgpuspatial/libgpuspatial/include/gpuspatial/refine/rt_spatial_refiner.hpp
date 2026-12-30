@@ -19,6 +19,8 @@
 #include "gpuspatial/refine/spatial_refiner.hpp"
 #include "gpuspatial/rt/rt_engine.hpp"
 
+#include <vector>
+
 #include <memory>
 
 namespace gpuspatial {
@@ -27,6 +29,8 @@ namespace gpuspatial {
 struct RTSpatialRefinerConfig {
   // The ray-tracing engine to use
   std::shared_ptr<RTEngine> rt_engine;
+  // ReRT-Mux: RERT_SHARED_DEVICE_DATA, the engine of every CUDA context, by context; empty: off
+  std::vector<std::shared_ptr<RTEngine>> rert_engines;
   // Prefer fast build the BVH
   bool prefer_fast_build = false;
   // Compress the BVH to save memory
