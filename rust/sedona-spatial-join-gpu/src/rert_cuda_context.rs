@@ -22,9 +22,10 @@
 //! are in K different contexts and do not wait for each other inside the CUDA driver.
 //!
 //! RERT_CUDA_CONTEXT_HEAVY_MB=<M> makes two classes.  A join whose build side holds M megabytes of geometry (WKB)
-//! or more is heavy and runs in context 0, the big one (RERT_CUDA_CONTEXT_BIG_PERCENT gives context 0 that share
-//! of the device memory, memory_manager.cc); every other join is light and the light joins take contexts
-//! 1 .. K-1 in turn.  The heavy joins need the memory and are few; the light joins are many, need little and
+//! or more is heavy and runs in a big context: contexts 0 .. B-1, B being RERT_CUDA_CONTEXT_BIG_COUNT (1 unless
+//! set), which the heavy joins take in turn (RERT_CUDA_CONTEXT_BIG_PERCENT gives the big contexts together that
+//! share of the device memory, memory_manager.cc); every other join is light and the light joins take contexts
+//! B .. K-1 in turn.  The heavy joins need the memory and are few; the light joins are many, need little and
 //! gain from running side by side.
 //! RERT_CUDA_CONTEXT_LOG=1: one line on stderr per join (build rows, megabytes, context).
 //! With one context this always answers 0.
@@ -36,6 +37,15 @@ use arrow_array::{Array, BinaryViewArray};
 use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_HEAVY: AtomicUsize = AtomicUsize::new(0);
+
+static BIG_COUNT: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("RERT_CUDA_CONTEXT_BIG_COUNT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1)
+});
 
 static HEAVY_BYTES: LazyLock<Option<f64>> = LazyLock::new(|| {
     std::env::var("RERT_CUDA_CONTEXT_HEAVY_MB")
@@ -66,10 +76,11 @@ pub(crate) fn pick(build: &[EvaluatedBatch]) -> usize {
             None => array.get_buffer_memory_size(),
         };
     }
+    let big = (*BIG_COUNT).min(contexts - 1);
     let context = if bytes as f64 >= heavy_bytes {
-        0
+        NEXT_HEAVY.fetch_add(1, Ordering::Relaxed) % big
     } else {
-        1 + turn % (contexts - 1)
+        big + turn % (contexts - big)
     };
     if *LOG {
         eprintln!(

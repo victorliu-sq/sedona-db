@@ -149,17 +149,22 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     const int pool_percent = std::max(0, std::min(init_pool_precent, 100));
     const size_t total_bytes =
         rmm::percent_of_free_device_memory(arena_percent > 0 ? arena_percent : pool_percent);
-    // RERT_CUDA_CONTEXT_BIG_PERCENT=<P>: context 0 gets P percent of that memory and the others share the rest
-    // (context 0 is where the joins with a large build side go, rert_cuda_context.rs); unset: equal shares
+    // RERT_CUDA_CONTEXT_BIG_PERCENT=<P>: the big contexts, contexts 0 .. B-1, share P percent of that memory
+    // equally and the others share the rest (the big contexts are where the joins with a large build side go,
+    // rert_cuda_context.rs); B is RERT_CUDA_CONTEXT_BIG_COUNT, 1 unless set.  Unset: equal shares for all.
     const char* big = std::getenv("RERT_CUDA_CONTEXT_BIG_PERCENT");
+    const char* big_count_env = std::getenv("RERT_CUDA_CONTEXT_BIG_COUNT");
+    const int big_count =
+        std::max(1, std::min(big_count_env != nullptr ? std::atoi(big_count_env) : 1, rert_contexts - 1));
     const int big_percent = big != nullptr ? std::max(1, std::min(std::atoi(big), 99)) : 0;
-    const size_t big_bytes = big_percent > 0 ? total_bytes / 100 * big_percent : total_bytes / rert_contexts;
-    const size_t small_bytes = (total_bytes - big_bytes) / (rert_contexts - 1);
+    const size_t big_bytes =
+        big_percent > 0 ? total_bytes / 100 * big_percent / big_count : total_bytes / rert_contexts;
+    const size_t small_bytes = (total_bytes - big_bytes * big_count) / (rert_contexts - big_count);
     auto* slots = new std::vector<cuda::mr::any_resource<cuda::mr::device_accessible>>();
     for (int slot = 0; slot < rert_contexts; slot++) {
       rert::CudaContexts::instance().Use(slot);
       rmm::mr::cuda_memory_resource upstream{};
-      const size_t bytes = slot == 0 ? big_bytes : small_bytes;
+      const size_t bytes = slot < big_count ? big_bytes : small_bytes;
       if (use_pool_ && arena_percent > 0) {
         slots->emplace_back(rmm::mr::arena_memory_resource{upstream, bytes});
       } else if (use_pool_) {
@@ -169,10 +174,10 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
       }
     }
     rert::CudaContexts::instance().Use(0);
-    GPUSPATIAL_LOG_INFO("ReRT-Mux: %d CUDA contexts, %zu MB of device memory for context 0, %zu MB for each other",
-                        rert_contexts, big_bytes / 1024 / 1024, small_bytes / 1024 / 1024);
+    GPUSPATIAL_LOG_INFO("ReRT-Mux: %d CUDA contexts, %zu MB of device memory for each of the %d big ones, %zu MB for each other",
+                        rert_contexts, big_bytes / 1024 / 1024, big_count, small_bytes / 1024 / 1024);
     std::vector<size_t> reserved(rert_contexts, small_bytes);
-    reserved[0] = big_bytes;
+    for (int slot = 0; slot < big_count; slot++) reserved[slot] = big_bytes;
     rert::CudaContextStats::instance().Start(reserved);
     tracker_.emplace(RertDispatch(slots));
   } else if (use_pool_) {
