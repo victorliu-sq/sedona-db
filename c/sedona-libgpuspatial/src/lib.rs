@@ -28,7 +28,8 @@ pub use error::GpuSpatialError;
 pub use options::GpuSpatialOptions;
 pub use predicate::GpuSpatialRelationPredicate;
 pub use sys::{
-    rert_cuda_contexts, rert_set_cuda_context, rert_set_reuse_refine_bvh, GpuSpatialIndex,
+    rert_cuda_contexts, rert_device_memory, rert_join_begin, rert_join_end, rert_join_enter,
+    rert_set_cuda_context, rert_set_reuse_refine_bvh, GpuSpatialIndex,
     GpuSpatialRefiner,
 };
 
@@ -58,6 +59,40 @@ mod sys {
     /// ReRT-Mux: the CUDA context of the indexes and refiners this thread creates from now on
     pub fn rert_set_cuda_context(slot: usize) {
         unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertSetCudaContext(slot as i32) }
+    }
+
+    /// ReRT-Mux: RERT_DEVICE_ELASTIC (libgpuspatial mem/rert_elastic_memory.hpp): the free device memory when
+    /// the library started (0: not started, or not elastic), the bytes taken from the device now, and those of
+    /// them that joins which have begun and not ended hold
+    pub fn rert_device_memory() -> (u64, u64, u64) {
+        let (mut free, mut in_use, mut running) = (0u64, 0u64, 0u64);
+        unsafe {
+            crate::libgpuspatial_glue_bindgen::GpuSpatialRertMemory(
+                &mut free,
+                &mut in_use,
+                &mut running,
+            )
+        };
+        (free, in_use, running)
+    }
+
+    /// ReRT-Mux: a join begins; `join` is a number of the caller's
+    pub fn rert_join_begin(join: u64) {
+        unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertJoinBegin(join) }
+    }
+
+    /// ReRT-Mux: a join ends: the most device bytes it held at one time, and those it still holds
+    pub fn rert_join_end(join: u64) -> (u64, u64) {
+        let (mut peak, mut held) = (0u64, 0u64);
+        unsafe {
+            crate::libgpuspatial_glue_bindgen::GpuSpatialRertJoinEnd(join, &mut peak, &mut held)
+        };
+        (peak, held)
+    }
+
+    /// ReRT-Mux: this thread works for `join` from now on (0: for none)
+    pub fn rert_join_enter(join: u64) {
+        unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertJoinEnter(join) }
     }
 
     /// Handles initialization of the GPU runtime.
@@ -235,6 +270,16 @@ mod sys {
 
     /// ReRT-Mux: nothing to set without the GPU library
     pub fn rert_set_cuda_context(_slot: usize) {}
+
+    /// ReRT-Mux: no device memory without the GPU library
+    pub fn rert_device_memory() -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
+    pub fn rert_join_begin(_join: u64) {}
+    pub fn rert_join_end(_join: u64) -> (u64, u64) {
+        (0, 0)
+    }
+    pub fn rert_join_enter(_join: u64) {}
 
     pub struct GpuSpatialIndex;
     pub struct GpuSpatialRefiner;

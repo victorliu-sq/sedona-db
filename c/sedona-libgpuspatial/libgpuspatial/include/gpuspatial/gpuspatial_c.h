@@ -247,6 +247,17 @@ int GpuSpatialRertCudaContexts(void);
  *  calling thread creates from now on.  Every call on such an object runs in its context.
  */
 void GpuSpatialRertSetCudaContext(int slot);
+
+/** ReRT-Mux: RERT_DEVICE_ELASTIC (mem/rert_elastic_memory.hpp), for the scheduler of the joins.
+ *  Memory: the free device memory when the library started (0: not started, or not elastic), the bytes taken from
+ *  the device now, and those of them that joins which have begun and not ended hold.
+ *  JoinBegin / JoinEnd: a join, by a number of the caller's; at its end the most bytes it held at one time and the
+ *  bytes it still holds.  JoinEnter: the calling thread works for this join from now on (0: for none).
+ */
+void GpuSpatialRertMemory(uint64_t* device_free, uint64_t* in_use, uint64_t* in_use_of_running_joins);
+void GpuSpatialRertJoinBegin(uint64_t join);
+void GpuSpatialRertJoinEnd(uint64_t join, uint64_t* peak, uint64_t* held);
+void GpuSpatialRertJoinEnter(uint64_t join);
 #ifdef __cplusplus
 }
 #endif

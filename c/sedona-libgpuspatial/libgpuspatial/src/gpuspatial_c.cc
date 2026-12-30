@@ -21,6 +21,7 @@
 #include "gpuspatial/mem/memory_manager.hpp"
 #include "gpuspatial/refine/rt_spatial_refiner.hpp"
 #include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
+#include "gpuspatial/mem/rert_elastic_memory.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rt_engine.hpp"
 #include "gpuspatial/utils/exception.hpp"
@@ -476,6 +477,25 @@ void GpuSpatialRertSetCudaContext(int slot) {
   const int k = gpuspatial::rert::CudaContextCount();
   gpuspatial::rert::CudaContexts::NextSlot() = slot < 0 ? 0 : slot % k;
 }
+
+// ReRT-Mux
+void GpuSpatialRertMemory(uint64_t* device_free, uint64_t* in_use, uint64_t* in_use_of_running_joins) {
+  auto& elastic = gpuspatial::rert::ElasticMemory::instance();
+  *device_free = elastic.enabled() ? elastic.device_free() : 0;
+  *in_use = elastic.in_use();
+  *in_use_of_running_joins = elastic.in_use_of_running_joins();
+}
+
+// ReRT-Mux
+void GpuSpatialRertJoinBegin(uint64_t join) { gpuspatial::rert::ElasticMemory::instance().JoinBegin(join); }
+
+// ReRT-Mux
+void GpuSpatialRertJoinEnd(uint64_t join, uint64_t* peak, uint64_t* held) {
+  gpuspatial::rert::ElasticMemory::instance().JoinEnd(join, peak, held);
+}
+
+// ReRT-Mux
+void GpuSpatialRertJoinEnter(uint64_t join) { gpuspatial::rert::ElasticMemory::ThreadJoin() = join; }
 
 // ReRT-Mux
 void GpuSpatialRertSetReuseRefineBvh(bool enable) {

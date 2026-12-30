@@ -16,6 +16,7 @@
 // under the License.
 
 #include "gpuspatial/mem/memory_manager.hpp"
+#include "gpuspatial/mem/rert_elastic_memory.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
 #include "rmm/aligned.hpp"
@@ -31,6 +32,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <vector>
@@ -58,6 +60,54 @@ rmm::mr::callback_memory_resource RertDispatch(RertSlots* slots) {
       [slots](void* p, std::size_t n, cuda::stream_ref stream, void*) {
         const int slot = rert::CudaContexts::ThreadSlot();
         (*slots)[slot].deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        rert::CudaContextStats::instance().Returned(slot, n);
+      }};
+}
+
+// ReRT-Mux: RERT_DEVICE_ELASTIC (rert_elastic_memory.hpp).  `arenas` holds the small blocks of every context; the
+// other blocks are taken from the device and given back to it, in the context that is current on the calling
+// thread.  Neither `arenas` nor `device` is ever destroyed.
+rmm::mr::callback_memory_resource RertElastic(RertSlots* arenas) {
+  auto* device = new cuda::mr::any_resource<cuda::mr::device_accessible>(rmm::mr::cuda_memory_resource{});
+  return rmm::mr::callback_memory_resource{
+      [arenas, device](std::size_t n, cuda::stream_ref stream, void*) {
+        auto& elastic = rert::ElasticMemory::instance();
+        const int slot = rert::CudaContexts::ThreadSlot();
+        const bool small = n < elastic.direct_bytes();
+        void* p = nullptr;
+        if (small) {
+          try {
+            p = (*arenas)[slot].allocate(stream, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+            rert::CudaContextStats::instance().Allocated(slot, n);
+            return p;
+          } catch (...) {
+            // the arena is full: this block comes from the device as well
+          }
+          elastic.SmallFromDevice();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(elastic.wait_ms());
+        for (;;) {
+          try {
+            p = device->allocate(stream, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+            break;
+          } catch (...) {
+            if (elastic.wait_ms() > 0 && elastic.WaitForReturn(deadline)) continue;
+            if (small) elastic.SmallFromDeviceFailed();
+            rert::CudaContextStats::instance().Failed(slot, n);
+            throw;
+          }
+        }
+        elastic.Taken(p, n);
+        rert::CudaContextStats::instance().Allocated(slot, n);
+        return p;
+      },
+      [arenas, device](void* p, std::size_t n, cuda::stream_ref stream, void*) {
+        const int slot = rert::CudaContexts::ThreadSlot();
+        if (rert::ElasticMemory::instance().Given(p, n)) {
+          device->deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        } else {
+          (*arenas)[slot].deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        }
         rert::CudaContextStats::instance().Returned(slot, n);
       }};
 }
@@ -143,7 +193,22 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     rert::CudaContextStats::instance().Start({reserved});
     tracker_.emplace(RertDispatch(new RertSlots{mr}));
   };
-  if (rert_contexts > 1) {
+  if (rert::ElasticMemory::instance().enabled()) {
+    // ReRT-Mux: RERT_DEVICE_ELASTIC, with one context or with several
+    const size_t arena_bytes = rert::ElasticMemory::instance().arena_mb() << 20;
+    auto* arenas = new RertSlots();
+    for (int slot = 0; slot < rert_contexts; slot++) {
+      if (rert_contexts > 1) rert::CudaContexts::instance().Use(slot);
+      rmm::mr::cuda_memory_resource upstream{};
+      arenas->emplace_back(rmm::mr::arena_memory_resource{upstream, arena_bytes});
+    }
+    if (rert_contexts > 1) rert::CudaContexts::instance().Use(0);
+    rert::ElasticMemory::instance().SetDeviceFree(rmm::available_device_memory().first);
+    GPUSPATIAL_LOG_INFO("ReRT-Mux: elastic device memory, %d CUDA contexts, an arena of %zu MB each, %zu MB free",
+                        rert_contexts, arena_bytes >> 20, rert::ElasticMemory::instance().device_free() >> 20);
+    rert::CudaContextStats::instance().Start(std::vector<size_t>(rert_contexts, arena_bytes));
+    tracker_.emplace(RertElastic(arenas));
+  } else if (rert_contexts > 1) {
     const char* arena = std::getenv("RERT_DEVICE_ARENA");
     const int arena_percent = arena != nullptr ? std::min(std::atoi(arena), 100) : 0;
     const int pool_percent = std::max(0, std::min(init_pool_precent, 100));
