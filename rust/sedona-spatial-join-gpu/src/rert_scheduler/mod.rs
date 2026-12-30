@@ -66,6 +66,9 @@ pub(crate) struct RertJoinRequest {
     pub(crate) build_key: RertBuildKey,
     pub(crate) build_bytes: usize,
     pub(crate) build_rows: usize,
+    /// Whether another join can have the same build side: false for a build side whose geometries have no
+    /// buffers to know it by (the result of an earlier step of the query, made anew every time)
+    pub(crate) recurring: bool,
 }
 
 impl RertJoinRequest {
@@ -93,6 +96,7 @@ impl RertJoinRequest {
             build_key: (rows, addresses, buffers.len()),
             build_bytes: bytes,
             build_rows: rows,
+            recurring: !buffers.is_empty(),
         }
     }
 }
@@ -177,9 +181,14 @@ impl RertScheduler {
         let turn = state.queue.arrive();
         let (context, builds, estimate) = loop {
             let overdue = arrived.elapsed() >= self.max_wait;
-            let mut place = state
-                .placement
-                .choose(&request.build_key, request.build_bytes);
+            let mut place = if request.recurring {
+                state
+                    .placement
+                    .choose(&request.build_key, request.build_bytes)
+            } else {
+                // nothing to find and nothing to keep: any context, and no join waits for this build
+                Some((state.placement.least_busy(), true))
+            };
             if place.is_none() && overdue {
                 place = Some((state.placement.least_busy(), true));
             }
@@ -200,7 +209,7 @@ impl RertScheduler {
         state.budget.reserve(estimate);
         state
             .placement
-            .admitted(&request.build_key, context, builds);
+            .admitted(&request.build_key, context, builds && request.recurring);
         let join = state.next_join;
         state.next_join += 1;
         drop(state);
@@ -224,6 +233,7 @@ impl RertScheduler {
             context,
             build_key: request.build_key,
             build_bytes: request.build_bytes,
+            recurring: request.recurring,
             estimate,
             built: AtomicBool::new(builds),
             waited,
@@ -240,6 +250,7 @@ pub(crate) struct RertJoinTicket {
     context: usize,
     build_key: RertBuildKey,
     build_bytes: usize,
+    recurring: bool,
     estimate: u64,
     built: AtomicBool,
     waited: Duration,
@@ -273,6 +284,9 @@ impl RertJoinTicket {
     }
 
     fn settle(&self, resident: bool) {
+        if !self.recurring {
+            return;
+        }
         let mut state = self.scheduler.state.lock();
         state
             .placement
