@@ -88,6 +88,10 @@ impl<Op: tg::BinaryPredicate + Send + Sync> SedonaScalarKernel for TgPredicate<O
         arg_types: &[SedonaType],
         args: &[ColumnarValue],
     ) -> Result<ColumnarValue> {
+        // ReRT-Mux: RERT_FILTER_BBOX_FIRST, a column against a constant is compared by bounding box first
+        if let Some(out) = crate::rert_filter_bbox_first::invoke::<Op>(arg_types, args)? {
+            return Ok(out);
+        }
         let executor = TgGeomExecutor::new(arg_types, args);
         let mut builder = BooleanBuilder::with_capacity(executor.num_iterations());
         executor.execute_wkb_wkb_void(|lhs, rhs| {
