@@ -65,6 +65,24 @@ class ElasticMemory {
   /// The free device memory once every context has its arena: what the elastic bytes can add up to
   void SetDeviceFree(size_t bytes) { device_free_ = bytes; }
   size_t device_free() const { return device_free_; }
+  /// What the elastic bytes can add up to now: device_free() less what has been taken from the device since
+  /// then outside this account (the OptiX pipelines and the driver's own memory of every CUDA context)
+  size_t device_free_for_joins() const {
+    const size_t free = device_free_, outside = outside_;
+    return free > outside ? free - outside : 0;
+  }
+  /// Whether it is time to look at the device's free memory again (at most every 20 ms)
+  bool TimeToObserve() {
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t last = observed_ms_;
+    return now - last >= 20 && observed_ms_.compare_exchange_strong(last, now);
+  }
+  /// The device says `free_now` bytes are free
+  void Observe(size_t free_now) {
+    const size_t free = device_free_, used = in_use_;
+    outside_ = free > used + free_now ? free - used - free_now : 0;
+  }
   size_t in_use() const { return in_use_; }
   /// The elastic bytes held by the joins that have begun and not ended
   size_t in_use_of_running_joins() const { return running_; }
@@ -153,6 +171,8 @@ class ElasticMemory {
   size_t direct_bytes_ = 0;
   int wait_ms_ = 0;
   std::atomic<size_t> device_free_{0};
+  std::atomic<size_t> outside_{0};
+  std::atomic<int64_t> observed_ms_{0};
   std::atomic<size_t> in_use_{0};
   std::atomic<size_t> running_{0};
   std::atomic<size_t> small_direct_{0};

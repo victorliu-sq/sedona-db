@@ -105,6 +105,8 @@ rmm::mr::callback_memory_resource RertElastic(RertSlots* arenas, RertRanges* ran
           }
         }
         elastic.Taken(p, n);
+        // what the device really has left, for the scheduler's budget (a CUDA context is current here)
+        if (elastic.TimeToObserve()) elastic.Observe(rmm::available_device_memory().first);
         rert::CudaContextStats::instance().Allocated(slot, n);
         return p;
       },

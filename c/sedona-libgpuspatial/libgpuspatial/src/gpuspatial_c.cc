@@ -505,7 +505,7 @@ void GpuSpatialRertSetCudaContext(int slot) {
 // ReRT-Mux
 void GpuSpatialRertMemory(uint64_t* device_free, uint64_t* in_use, uint64_t* in_use_of_running_joins) {
   auto& elastic = gpuspatial::rert::ElasticMemory::instance();
-  *device_free = elastic.enabled() ? elastic.device_free() : 0;
+  *device_free = elastic.enabled() ? elastic.device_free_for_joins() : 0;
   *in_use = elastic.in_use();
   *in_use_of_running_joins = elastic.in_use_of_running_joins();
 }
