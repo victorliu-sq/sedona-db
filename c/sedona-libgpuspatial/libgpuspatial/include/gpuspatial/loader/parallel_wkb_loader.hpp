@@ -17,6 +17,7 @@
 #pragma once
 #include "gpuspatial/geom/geometry_type.hpp"
 #include "gpuspatial/loader/device_geometries.hpp"
+#include "gpuspatial/loader/rert_polygon_wkb.cuh"  // ReRT-Mux
 #include "gpuspatial/mem/memory_manager.hpp"
 #include "gpuspatial/utils/logger.hpp"
 #include "gpuspatial/utils/markers.hpp"
@@ -608,6 +609,18 @@ class ParallelWkbLoader {
     updateGeometryType(array_view, begin, end);
     sw.stop();
     t_fetch_type = sw.ms();
+
+    // ReRT-Mux: RERT_GPU_DECODE_POLYGON_WKB, polygons and multi-polygons are read on the device
+    // (rert_polygon_wkb.cuh); false, with nothing appended, when a row is not read there: the CPU path below
+    if (RertGpuDecodePolygonWkbSwitch() &&
+        (geometry_type_ == GeometryType::kPolygon ||
+         geometry_type_ == GeometryType::kMultiPolygon) &&
+        RertDecodePolygonWkb(stream, array_view, begin, end,
+                             geometry_type_ == GeometryType::kMultiPolygon,
+                             geoms_.num_parts, geoms_.num_rings, geoms_.num_points,
+                             geoms_.vertices, geoms_.mbrs)) {
+      return;
+    }
 
     // reserve space
     geoms_.vertices.reserve(est_bytes / sizeof(POINT_T), stream);
