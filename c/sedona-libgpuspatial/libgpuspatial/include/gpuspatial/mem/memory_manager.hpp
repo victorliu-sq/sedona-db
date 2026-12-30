@@ -16,6 +16,7 @@
 // under the License.
 
 #pragma once
+#include "rmm/mr/arena_memory_resource.hpp"  // ReRT-Mux: RERT_DEVICE_ARENA
 #include "rmm/mr/cuda_async_memory_resource.hpp"
 #include "rmm/mr/per_device_resource.hpp"
 #include "rmm/mr/pool_memory_resource.hpp"

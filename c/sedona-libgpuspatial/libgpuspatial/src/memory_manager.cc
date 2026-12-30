@@ -25,6 +25,8 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
+#include <cstdlib>
 #include <mutex>
 
 namespace gpuspatial {
@@ -100,8 +102,24 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     GPUSPATIAL_LOG_INFO("Creating RMM pool memory resource with size %zu MB",
                         pool_bytes / 1024 / 1024);
 
-    PoolMR pool_mr{cuda_mr, pool_bytes};
-    tracker_.emplace(pool_mr);
+    // ReRT-Mux: RERT_DEVICE_ARENA=<percent> in the environment: rmm's arena_memory_resource in place of the pool,
+    // its global arena that percent of the free device memory (it does not grow).  The pool has one mutex for
+    // every allocation and return of every thread, and records a CUDA event at each return; the arena gives each
+    // CUDA stream an arena of its own (superblocks of 1 MiB or more, taken from the global arena), so allocations
+    // on different streams do not meet at one lock.  Unset: the pool, as before.
+    const char* rert_arena = std::getenv("RERT_DEVICE_ARENA");
+    int rert_arena_percent = rert_arena != nullptr ? std::atoi(rert_arena) : 0;
+    if (rert_arena_percent > 0) {
+      auto arena_bytes =
+          rmm::percent_of_free_device_memory(std::min(rert_arena_percent, 100));
+      GPUSPATIAL_LOG_INFO("ReRT-Mux: RMM arena memory resource with size %zu MB",
+                          arena_bytes / 1024 / 1024);
+      rmm::mr::arena_memory_resource arena_mr{cuda_mr, arena_bytes};
+      tracker_.emplace(arena_mr);
+    } else {
+      PoolMR pool_mr{cuda_mr, pool_bytes};
+      tracker_.emplace(pool_mr);
+    }
   } else {
     tracker_.emplace(cuda_mr);
   }
