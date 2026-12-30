@@ -16,19 +16,66 @@
 // under the License.
 
 //! ReRT-Mux: RERT_CUDA_CONTEXTS=<K> in the environment gives the process K CUDA contexts instead of one
-//! (libgpuspatial rt/rert_cuda_contexts.hpp).  Here a spatial join is given the context its GPU work runs in:
-//! the joins take the contexts in turn, so K joins that run at the same time are in K different contexts and
-//! do not wait for each other inside the CUDA driver.  With one context this always answers 0.
+//! (libgpuspatial rt/rert_cuda_contexts.hpp).  Here a spatial join is given the context its GPU work runs in.
+//!
+//! Without RERT_CUDA_CONTEXT_HEAVY_MB the joins take the K contexts in turn, so K joins that run at the same time
+//! are in K different contexts and do not wait for each other inside the CUDA driver.
+//!
+//! RERT_CUDA_CONTEXT_HEAVY_MB=<M> makes two classes.  A join whose build side holds M megabytes of geometry (WKB)
+//! or more is heavy and runs in context 0, the big one (RERT_CUDA_CONTEXT_BIG_PERCENT gives context 0 that share
+//! of the device memory, memory_manager.cc); every other join is light and the light joins take contexts
+//! 1 .. K-1 in turn.  The heavy joins need the memory and are few; the light joins are many, need little and
+//! gain from running side by side.
+//! RERT_CUDA_CONTEXT_LOG=1: one line on stderr per join (build rows, megabytes, context).
+//! With one context this always answers 0.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
+
+use arrow_array::{Array, BinaryViewArray};
+use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// The CUDA context of the join being planned now.
-pub(crate) fn pick() -> usize {
+static HEAVY_BYTES: LazyLock<Option<f64>> = LazyLock::new(|| {
+    std::env::var("RERT_CUDA_CONTEXT_HEAVY_MB")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|mb| mb * 1024.0 * 1024.0)
+});
+
+static LOG: LazyLock<bool> = LazyLock::new(|| std::env::var_os("RERT_CUDA_CONTEXT_LOG").is_some());
+
+/// The CUDA context of the join whose build side is `build`.
+pub(crate) fn pick(build: &[EvaluatedBatch]) -> usize {
     let contexts = sedona_libgpuspatial::rert_cuda_contexts();
     if contexts <= 1 {
         return 0;
     }
-    NEXT.fetch_add(1, Ordering::Relaxed) % contexts
+    let turn = NEXT.fetch_add(1, Ordering::Relaxed);
+    let Some(heavy_bytes) = *HEAVY_BYTES else {
+        return turn % contexts;
+    };
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    for batch in build {
+        let array = batch.geom_array.geometry_array();
+        rows += array.len();
+        bytes += match array.as_any().downcast_ref::<BinaryViewArray>() {
+            Some(views) => views.total_buffer_bytes_used(),
+            None => array.get_buffer_memory_size(),
+        };
+    }
+    let context = if bytes as f64 >= heavy_bytes {
+        0
+    } else {
+        1 + turn % (contexts - 1)
+    };
+    if *LOG {
+        eprintln!(
+            "rert_cuda_context: build side {rows} rows, {:.2} MB -> context {context}",
+            bytes as f64 / 1024.0 / 1024.0
+        );
+    }
+    context
 }

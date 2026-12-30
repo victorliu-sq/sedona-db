@@ -111,12 +111,19 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     const char* arena = std::getenv("RERT_DEVICE_ARENA");
     const int arena_percent = arena != nullptr ? std::min(std::atoi(arena), 100) : 0;
     const int pool_percent = std::max(0, std::min(init_pool_precent, 100));
-    const size_t bytes =
-        rmm::percent_of_free_device_memory(arena_percent > 0 ? arena_percent : pool_percent) / rert_contexts;
+    const size_t total_bytes =
+        rmm::percent_of_free_device_memory(arena_percent > 0 ? arena_percent : pool_percent);
+    // RERT_CUDA_CONTEXT_BIG_PERCENT=<P>: context 0 gets P percent of that memory and the others share the rest
+    // (context 0 is where the joins with a large build side go, rert_cuda_context.rs); unset: equal shares
+    const char* big = std::getenv("RERT_CUDA_CONTEXT_BIG_PERCENT");
+    const int big_percent = big != nullptr ? std::max(1, std::min(std::atoi(big), 99)) : 0;
+    const size_t big_bytes = big_percent > 0 ? total_bytes / 100 * big_percent : total_bytes / rert_contexts;
+    const size_t small_bytes = (total_bytes - big_bytes) / (rert_contexts - 1);
     auto* slots = new std::vector<cuda::mr::any_resource<cuda::mr::device_accessible>>();
     for (int slot = 0; slot < rert_contexts; slot++) {
       rert::CudaContexts::instance().Use(slot);
       rmm::mr::cuda_memory_resource upstream{};
+      const size_t bytes = slot == 0 ? big_bytes : small_bytes;
       if (use_pool_ && arena_percent > 0) {
         slots->emplace_back(rmm::mr::arena_memory_resource{upstream, bytes});
       } else if (use_pool_) {
@@ -126,8 +133,8 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
       }
     }
     rert::CudaContexts::instance().Use(0);
-    GPUSPATIAL_LOG_INFO("ReRT-Mux: %d CUDA contexts, %zu MB of device memory each", rert_contexts,
-                        bytes / 1024 / 1024);
+    GPUSPATIAL_LOG_INFO("ReRT-Mux: %d CUDA contexts, %zu MB of device memory for context 0, %zu MB for each other",
+                        rert_contexts, big_bytes / 1024 / 1024, small_bytes / 1024 / 1024);
     rmm::mr::callback_memory_resource dispatch{
         [slots](std::size_t n, cuda::stream_ref stream, void*) {
           return (*slots)[rert::CudaContexts::ThreadSlot()].allocate(stream, n,
