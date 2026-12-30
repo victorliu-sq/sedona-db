@@ -26,6 +26,9 @@
 #include "rmm/cuda_stream_view.hpp"
 #include "rmm/device_uvector.hpp"
 namespace gpuspatial {
+namespace rert {
+struct SmIndex;  // ReRT-Mux: RERT_SM_TRAVERSAL (index/rert_sm_index.cuh)
+}
 
 /** * @brief A spatial index implementation using NVIDIA OptiX ray tracing engine.
  *
@@ -55,6 +58,7 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
     // output
     Queue<index_t> build_indices;
     rmm::device_uvector<index_t> probe_indices{0, rmm::cuda_stream_default};
+    bool rert_sm = false;  // ReRT-Mux: RERT_SM_TRAVERSAL, this probe's filter runs on the SMs
 #ifdef GPUSPATIAL_PROFILING
     // counters
     double alloc_ms = 0.0;
@@ -106,6 +110,8 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
   rmm::device_uvector<point_t> points_{0, rmm::cuda_stream_default};
   rmm::device_buffer bvh_buffer_{0, rmm::cuda_stream_default};
   OptixTraversableHandle handle_;
+  // ReRT-Mux: RERT_SM_TRAVERSAL, a second BVH over rects_ for the SMs; null: off, or the index is over points
+  std::shared_ptr<rert::SmIndex> rert_sm_;
 #ifdef GPUSPATIAL_PROFILING
   double push_build_ms_ = 0.0f;
   double finish_building_ms_ = 0.0f;

@@ -17,6 +17,8 @@
 // under the License.
 #include "gpuspatial/index/rt_spatial_index.cuh"
 #include "gpuspatial/index/rert_point_wkb.cuh"  // ReRT-Mux
+#define CUBQL_GPU_BUILDER_IMPLEMENTATION 1     // ReRT-Mux: RERT_SM_TRAVERSAL
+#include "gpuspatial/index/rert_sm_index.cuh"  // ReRT-Mux
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_optix_contexts.hpp"  // ReRT-Mux
@@ -31,6 +33,7 @@
 
 #include "rmm/exec_policy.hpp"
 
+#include <optional>
 #include <thrust/logical.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
@@ -285,6 +288,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Clear() {
   bvh_buffer_.shrink_to_fit(stream);
   rects_.resize(0, stream);
   rects_.shrink_to_fit(stream);
+  rert_sm_.reset();  // ReRT-Mux: RERT_SM_TRAVERSAL
   points_.resize(0, stream);
   points_.shrink_to_fit(stream);
   stream.sync();
@@ -355,6 +359,11 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
     rert_engine()->RertForgetHandle(handle_);
   }
   stream.sync();
+  // ReRT-Mux: RERT_SM_TRAVERSAL, the same boxes as a BVH for the SMs
+  if (rert::CoreDispatch::Get().enabled() && !indexing_points_ && rects_.size() > 0) {
+    rert_sm_ = std::make_shared<rert::SmIndex>();
+    rert::SmBuild(*rert_sm_, stream, ArrayView<box_t>(rects_));
+  }
   GPUSPATIAL_LOG_INFO(
       "RTSpatialIndex %p (Free %zu MB), FinishBuilding Index on %s, Total geoms: %zu",
       this, rmm::available_device_memory().first / 1024 / 1024,
@@ -430,6 +439,12 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
                        return is_point;
                      });
 
+  // ReRT-Mux: RERT_SM_TRAVERSAL, the RT cores or the SMs for this filter
+  std::optional<rert::CoreDispatch::Ticket> rert_ticket;
+  if (rert_sm_ != nullptr) {
+    rert_ticket.emplace(rert_points != nullptr ? rert_points->size() : n_rects);
+    ctx.rert_sm = rert_ticket->sm();
+  }
   if (probe_points) {
     d_points.resize(d_rects.size(), stream);
     thrust::transform(
@@ -440,7 +455,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
     if (rert_points != nullptr) {  // ReRT-Mux
       d_points = std::move(*rert_points);
     }
-  } else {
+  } else if (!ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL, the SMs need no BVH over the probe boxes
     // Build a BVH over the MBRs of the stream geometries
     rmm::device_uvector<OptixAabb> aabbs(n_rects, stream);
     thrust::transform(
@@ -617,6 +632,15 @@ template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildBox(SpatialIndexContext& ctx,
                                                      ArrayView<point_t> points,
                                                      bool counting) const {
+  if (ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL
+    rert::SmPointQuery(
+        *rert_sm_, ctx.stream, ArrayView<box_t>(rects_), points,
+        counting ? ctx.counter->data() : nullptr,
+        counting ? QueueView<index_t>() : ctx.build_indices.DeviceObject(),
+        counting ? ArrayView<index_t>()
+                 : ArrayView<index_t>(ctx.probe_indices.data(), ctx.probe_indices.size()));
+    return;
+  }
   using launch_params_t = detail::LaunchParamsPointQuery<point_t>;
 
   ctx.shader_id = GetPointQueryShaderId<point_t>();
@@ -651,6 +675,15 @@ template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildBox(SpatialIndexContext& ctx,
                                                      ArrayView<box_t> rects,
                                                      bool counting) const {
+  if (ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL
+    rert::SmBoxQuery(
+        *rert_sm_, ctx.stream, ArrayView<box_t>(rects_), rects,
+        counting ? ctx.counter->data() : nullptr,
+        counting ? QueueView<index_t>() : ctx.build_indices.DeviceObject(),
+        counting ? ArrayView<index_t>()
+                 : ArrayView<index_t>(ctx.probe_indices.data(), ctx.probe_indices.size()));
+    return;
+  }
   // forward cast: cast rays from stream geometries with the BVH of build geometries
   {
     auto dim_x = std::min(OPTIX_MAX_RAYS, rects.size());

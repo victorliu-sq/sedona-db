@@ -73,6 +73,7 @@ endif()
 include(cmake/thirdparty/get_nanoarrow.cmake)
 include(cmake/thirdparty/get_geoarrow.cmake)
 include(cmake/thirdparty/get_rmm.cmake)
+include(cmake/thirdparty/get_cubql.cmake) # ReRT-Mux: RERT_SM_TRAVERSAL
 
 if(NOT BUILD_SHARED_LIBS)
   include("${rapids-cmake-dir}/export/find_package_file.cmake")
@@ -163,7 +164,7 @@ target_include_directories(gpuspatial
                            PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include> # For generated logger header
                                   $<INSTALL_INTERFACE:include> # Path for installed headers
-                           PRIVATE src)
+                           PRIVATE src ${RERT_CUBQL_INCLUDE_DIR}) # ReRT-Mux: cuBQL
 
 # Set compile options
 target_compile_options(gpuspatial
