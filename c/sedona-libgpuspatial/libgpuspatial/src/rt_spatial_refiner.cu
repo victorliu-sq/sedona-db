@@ -17,6 +17,7 @@
 // under the License.
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/loader/parallel_wkb_loader.hpp"
+#include "gpuspatial/refine/rert_probe_geometries_cache.hpp"  // ReRT-Mux
 #include "gpuspatial/refine/rt_spatial_refiner.cuh"
 #include "gpuspatial/relate/relate_engine.cuh"
 #include "gpuspatial/utils/logger.hpp"
@@ -181,14 +182,40 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
                   probe_indices_map);
   ctx.cuda_stream.synchronize();  // Ensure h_uniq_indices is ready before parsing
 
-  loader_t loader(thread_pool_);
-  loader_t::Config loader_config;
-  loader_config.memory_quota = config_.wkb_parser_memory_quota / config_.concurrency;
+  // ReRT-Mux: RERT_CACHE_PROBE_GEOMETRIES, the device geometries of these probe rows from an earlier refinement
+  // (rert_probe_geometries_cache.hpp); rert_probe_geoms stays nullptr when the switch is off
+  using rert_probe_cache_t = RertProbeGeometriesCache<dev_geometries_t>;
+  std::shared_ptr<const dev_geometries_t> rert_probe_geoms;
+  RertProbeGeometriesKey rert_probe_key;
+  bool rert_probe_cache = RertCacheProbeGeometriesMB() > 0 && probe_array->null_count == 0;
+  if (rert_probe_cache) {
+    for (auto row : probe_indices_map.h_uniq_indices) {
+      auto item = ArrowArrayViewGetBytesUnsafe(probe_array, row);
+      rert_probe_key.Add(item.data.as_uint8, item.size_bytes);
+    }
+    rert_probe_geoms = rert_probe_cache_t::instance().Find(rert_probe_key);
+    if (rert_probe_geoms) rert_probe_cache_t::Log("hit", rert_probe_key);
+  } else if (RertCacheProbeGeometriesMB() > 0) {
+    rert_probe_cache_t::Log("bypass", rert_probe_key);
+  }
+  if (!rert_probe_geoms) {
+    loader_t loader(thread_pool_);
+    loader_t::Config loader_config;
+    loader_config.memory_quota = config_.wkb_parser_memory_quota / config_.concurrency;
 
-  loader.Init(loader_config);
-  loader.Parse(ctx.cuda_stream, probe_array, probe_indices_map.h_uniq_indices.begin(),
-               probe_indices_map.h_uniq_indices.end());
-  auto probe_geoms = std::move(loader.Finish(ctx.cuda_stream));
+    loader.Init(loader_config);
+    loader.Parse(ctx.cuda_stream, probe_array, probe_indices_map.h_uniq_indices.begin(),
+                 probe_indices_map.h_uniq_indices.end());
+    auto rert_parsed =
+        std::make_shared<dev_geometries_t>(std::move(loader.Finish(ctx.cuda_stream)));
+    if (rert_probe_cache) {
+      ctx.cuda_stream.synchronize();  // other CUDA streams will read these
+      bool kept = rert_probe_cache_t::instance().Insert(rert_probe_key, rert_parsed);
+      rert_probe_cache_t::Log(kept ? "miss" : "full", rert_probe_key);
+    }
+    rert_probe_geoms = std::move(rert_parsed);
+  }
+  const dev_geometries_t& probe_geoms = *rert_probe_geoms;
 
 #ifdef GPUSPATIAL_PROFILING
   ctx.cuda_stream.synchronize();
