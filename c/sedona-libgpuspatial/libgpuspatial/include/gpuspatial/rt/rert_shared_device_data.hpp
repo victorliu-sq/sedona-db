@@ -54,7 +54,7 @@ inline bool SharedDeviceData() {
 // A stream of the context that is current on the calling thread.  Every context has one pool of streams for all
 // indexes and refiners; the pools are never destroyed.  `stack_bytes` > 0: the context's kernel stack size, set
 // when its pool is made (the refiner sets it in its constructor, which now runs in one context only).
-inline rmm::cuda_stream_view SharedStream(size_t stack_bytes = 0) {
+inline auto SharedStream(size_t stack_bytes = 0) {
   static std::mutex mutex;
   static std::array<rmm::cuda_stream_pool*, 64> pools{};
   static std::array<bool, 64> stack_set{};

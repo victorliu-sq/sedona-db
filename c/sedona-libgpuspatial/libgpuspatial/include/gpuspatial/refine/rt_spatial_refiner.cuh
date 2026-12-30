@@ -108,8 +108,9 @@ class RTSpatialRefiner : public SpatialRefiner {
                ? config_.rt_engine.get()
                : config_.rert_engines[rert::CudaContexts::ThreadSlot()].get();
   }
-  rmm::cuda_stream_view rert_stream() const {
-    return config_.rert_engines.empty() ? stream_pool_->get_stream() : rert::SharedStream(config_.stack_size_bytes);
+  auto rert_stream() const {
+    if (config_.rert_engines.empty()) return stream_pool_->get_stream();
+    return rert::SharedStream(config_.stack_size_bytes);
   }
   std::shared_ptr<ThreadPool> thread_pool_;
   std::unique_ptr<ParallelWkbLoader<point_t, index_t>> wkb_loader_;
