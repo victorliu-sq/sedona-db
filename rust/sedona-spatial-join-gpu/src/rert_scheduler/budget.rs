@@ -46,6 +46,16 @@ impl Budget {
         kept + self.reserved + estimate <= device_free / 100 * self.percent
     }
 
+    /// For the record of a join: bytes kept by no running join, bytes reserved for the running joins, the limit
+    pub(super) fn account(&self) -> (u64, u64, u64) {
+        let (device_free, in_use, in_use_of_running_joins) = sedona_libgpuspatial::rert_device_memory();
+        (
+            in_use.saturating_sub(in_use_of_running_joins),
+            self.reserved,
+            device_free / 100 * self.percent,
+        )
+    }
+
     pub(super) fn reserve(&mut self, estimate: u64) {
         self.reserved += estimate;
     }

@@ -147,7 +147,7 @@ static GLOBAL: LazyLock<Option<RertScheduler>> = LazyLock::new(|| {
         let mut file = File::create(format!("{dir}/scheduler_joins.csv")).ok()?;
         writeln!(
             file,
-            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join"
+            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join,waited_build_ms,waited_memory_ms,waited_turn_ms,kept_mb,reserved_mb,limit_mb,running"
         )
         .ok()?;
         Some(Mutex::new(file))
@@ -179,7 +179,10 @@ impl RertScheduler {
         let arrived = Instant::now();
         let mut state = self.state.lock();
         let turn = state.queue.arrive();
+        // what the join waited for, ms: another join's build of its build side, memory, an earlier join's turn
+        let mut waited_for = [0u64; 3];
         let (context, builds, estimate) = loop {
+            let looked = Instant::now();
             let overdue = arrived.elapsed() >= self.max_wait;
             let mut place = if request.recurring {
                 state
@@ -193,6 +196,7 @@ impl RertScheduler {
                 place = Some((state.placement.least_busy(), true));
             }
             let mut ready = false;
+            let mut cause = 0;
             if let Some((context, builds)) = place {
                 let estimate = state.estimate.of(&request, builds);
                 let running = state.placement.running_joins();
@@ -200,11 +204,15 @@ impl RertScheduler {
                 if overdue || (ready && state.queue.may_pass(turn)) {
                     break (context, builds, estimate);
                 }
+                cause = if ready { 2 } else { 1 };
             }
             state.queue.set_ready(turn, ready);
             self.changed
                 .wait_for(&mut state, Duration::from_millis(50));
+            waited_for[cause] += looked.elapsed().as_millis() as u64;
         };
+        let account = state.budget.account();
+        let running_at_admission = state.placement.running_joins();
         state.queue.leave(turn);
         state.budget.reserve(estimate);
         state
@@ -237,6 +245,9 @@ impl RertScheduler {
             estimate,
             built: AtomicBool::new(builds),
             waited,
+            waited_for,
+            account,
+            running_at_admission,
             admitted: Instant::now(),
         }
     }
@@ -252,6 +263,9 @@ pub(crate) struct RertJoinTicket {
     build_bytes: usize,
     recurring: bool,
     estimate: u64,
+    waited_for: [u64; 3],
+    account: (u64, u64, u64),
+    running_at_admission: usize,
     built: AtomicBool,
     waited: Duration,
     admitted: Instant,
@@ -310,7 +324,7 @@ impl Drop for RertJoinTicket {
             let mb = |bytes: u64| bytes as f64 / 1048576.0;
             let _ = writeln!(
                 record.lock(),
-                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{}",
+                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.0},{:.0},{:.0},{}",
                 (self.admitted - self.scheduler.started).as_millis(),
                 self.context,
                 mb(self.build_bytes as u64),
@@ -320,7 +334,14 @@ impl Drop for RertJoinTicket {
                 mb(left),
                 self.waited.as_millis(),
                 self.admitted.elapsed().as_millis(),
-                self.join
+                self.join,
+                self.waited_for[0],
+                self.waited_for[1],
+                self.waited_for[2],
+                mb(self.account.0),
+                mb(self.account.1),
+                mb(self.account.2),
+                self.running_at_admission
             );
         }
     }
