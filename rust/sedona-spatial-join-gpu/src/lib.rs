@@ -20,6 +20,7 @@ mod join_provider;
 mod rert_cache_index;
 mod rert_gpu_decode_point_wkb; // ReRT-Mux
 mod rert_cache_index_gpu; // ReRT-Mux
+mod rert_cuda_context; // ReRT-Mux
 
 pub mod options;
 pub mod physical_planner;

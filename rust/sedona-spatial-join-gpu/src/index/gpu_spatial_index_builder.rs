@@ -158,12 +158,15 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
                 AtomicUsize::new(self.probe_threads_count),
             )?));
         }
+        // ReRT-Mux: RERT_CUDA_CONTEXTS, the CUDA context this join's GPU work runs in (rert_cuda_context.rs)
+        let rert_cuda_context = crate::rert_cuda_context::pick();
+        sedona_libgpuspatial::rert_set_cuda_context(rert_cuda_context);
         // ReRT-Mux: with gpu.rert_cache_index_reuse_index, what an earlier query built for these geometries
         let rert_build_side = if self.gpu_options.rert_cache_index_reuse_index {
             crate::rert_cache_index_gpu::BuildSide::of(
                 &self.indexed_batches,
                 format!(
-                    "{:?} {} {} {} {} {}",
+                    "{:?} {} {} {} {} {} {rert_cuda_context}",
                     self.indexed_batches[0].geom_array.sedona_type(),
                     self.probe_threads_count,
                     self.gpu_options.device_id,

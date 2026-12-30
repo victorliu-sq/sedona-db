@@ -20,6 +20,7 @@
 #include "gpuspatial/index/spatial_index.hpp"
 #include "gpuspatial/mem/memory_manager.hpp"
 #include "gpuspatial/refine/rt_spatial_refiner.hpp"
+#include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rt_engine.hpp"
 #include "gpuspatial/utils/exception.hpp"
 
@@ -65,6 +66,19 @@ struct GpuSpatialRuntimeExporter {
   struct Payload {
     std::shared_ptr<gpuspatial::RTEngine> rt_engine;
     int device_id;
+    // ReRT-Mux: RERT_CUDA_CONTEXTS, the engines of contexts 1 .. K-1 (rt_engine is context 0's)
+    std::vector<std::shared_ptr<gpuspatial::RTEngine>> rert_engines;
+    const std::shared_ptr<gpuspatial::RTEngine>& rert_engine(int slot) const {
+      return slot == 0 ? rt_engine : rert_engines[slot - 1];
+    }
+    // ReRT-Mux: before any GPU work on an object of context `slot` (one context: the device, as before)
+    void rert_use(int slot) const {
+      if (gpuspatial::rert::CudaContextCount() > 1) {
+        gpuspatial::rert::CudaContexts::instance().Use(slot);
+      } else {
+        CUDA_CHECK(cudaSetDevice(device_id));
+      }
+    }
   };
 
   using private_data_t = GpuSpatialWrapper<Payload>;
@@ -83,12 +97,20 @@ struct GpuSpatialRuntimeExporter {
       auto rt_config = gpuspatial::get_default_rt_config(ptx_root);
 
       CUDA_CHECK(cudaSetDevice(config->device_id));
+      gpuspatial::rert::CudaContexts::instance().Init(config->device_id);  // ReRT-Mux
 
       gpuspatial::MemoryManager::instance().Init(config->use_cuda_memory_pool,
                                                  config->cuda_memory_pool_init_precent);
 
-      static_cast<private_data_t*>(self->private_data)
-          ->payload.rt_engine->Init(rt_config);
+      auto& payload = static_cast<private_data_t*>(self->private_data)->payload;
+      payload.rt_engine->Init(rt_config);
+      // ReRT-Mux: RERT_CUDA_CONTEXTS, an engine (OptiX context, modules, pipelines) in every other context
+      for (int slot = 1; slot < gpuspatial::rert::CudaContextCount(); slot++) {
+        gpuspatial::rert::CudaContexts::instance().Use(slot);
+        payload.rert_engines.push_back(std::make_shared<gpuspatial::RTEngine>());
+        payload.rert_engines.back()->Init(rt_config);
+      }
+      gpuspatial::rert::CudaContexts::instance().Use(0);
     });
   }
 
@@ -119,6 +141,7 @@ struct GpuSpatialIndexFloat2DExporter {
   struct Payload {
     std::unique_ptr<spatial_index_t> index;
     runtime_data_t* rdata;
+    int rert_slot = 0;  // ReRT-Mux: the CUDA context this index lives in
   };
 
   struct ResultBuffer {
@@ -142,11 +165,12 @@ struct GpuSpatialIndexFloat2DExporter {
 
     gpuspatial::RTSpatialIndexConfig index_config;
 
-    index_config.rt_engine = rdata->payload.rt_engine;
+    const int rert_slot = gpuspatial::rert::CudaContexts::NextSlot();  // ReRT-Mux
+    index_config.rt_engine = rdata->payload.rert_engine(rert_slot);
     index_config.concurrency = config->concurrency;
 
     // Create SpatialIndex may involve GPU operations, set device here
-    CUDA_CHECK(cudaSetDevice(rdata->payload.device_id));
+    rdata->payload.rert_use(rert_slot);
 
     auto uniq_index = gpuspatial::CreateRTSpatialIndex<float, 2>(index_config);
 
@@ -159,7 +183,8 @@ struct GpuSpatialIndexFloat2DExporter {
     out->get_last_error = &CGetLastError;
     out->context_get_last_error = &CContextGetLastError;
     out->release = &CRelease;
-    out->private_data = new private_data_t{Payload{std::move(uniq_index), rdata}, ""};
+    out->private_data =
+        new private_data_t{Payload{std::move(uniq_index), rdata, rert_slot}, ""};
   }
 
   static void CCreateContext(struct SedonaSpatialIndexContext* context) {
@@ -266,6 +291,8 @@ struct GpuSpatialIndexFloat2DExporter {
   }
 
   static void CRelease(self_t* self) {
+    auto* rert_data = static_cast<private_data_t*>(self->private_data);
+    if (rert_data != nullptr) rert_data->payload.rdata->payload.rert_use(rert_data->payload.rert_slot);
     delete static_cast<private_data_t*>(self->private_data);
     self->private_data = nullptr;
   }
@@ -274,7 +301,7 @@ struct GpuSpatialIndexFloat2DExporter {
     auto* private_data = static_cast<private_data_t*>(self->private_data);
     auto* r_data = private_data->payload.rdata;
 
-    CUDA_CHECK(cudaSetDevice(r_data->payload.device_id));
+    r_data->payload.rert_use(private_data->payload.rert_slot);  // ReRT-Mux
     return *(private_data->payload.index);
   }
 };
@@ -295,6 +322,7 @@ struct GpuSpatialRefinerExporter {
     std::unique_ptr<gpuspatial::SpatialRefiner> refiner;
     nanoarrow::UniqueArrayView build_array_view;
     runtime_data_t* rdata;
+    int rert_slot = 0;  // ReRT-Mux: the CUDA context this refiner lives in
   };
   using private_data_t = GpuSpatialWrapper<Payload>;
 
@@ -304,13 +332,14 @@ struct GpuSpatialRefinerExporter {
 
     gpuspatial::RTSpatialRefinerConfig refiner_config;
 
-    refiner_config.rt_engine = rdata->payload.rt_engine;
+    const int rert_slot = gpuspatial::rert::CudaContexts::NextSlot();  // ReRT-Mux
+    refiner_config.rt_engine = rdata->payload.rert_engine(rert_slot);
     refiner_config.concurrency = config->concurrency;
     refiner_config.compact = config->compress_bvh;
     refiner_config.pipeline_batches = config->pipeline_batches;
 
     // Create Refinner may involve GPU operations, set device here
-    CUDA_CHECK(cudaSetDevice(rdata->payload.device_id));
+    rdata->payload.rert_use(rert_slot);
 
     auto refiner = gpuspatial::CreateRTSpatialRefiner(refiner_config);
 
@@ -322,7 +351,7 @@ struct GpuSpatialRefinerExporter {
     out->get_last_error = &CGetLastError;
     out->release = &CRelease;
     out->private_data = new private_data_t{
-        Payload{std::move(refiner), nanoarrow::UniqueArrayView(), rdata}, ""};
+        Payload{std::move(refiner), nanoarrow::UniqueArrayView(), rdata, rert_slot}, ""};
   }
 
   static int CClear(SedonaSpatialRefiner* self) {
@@ -395,6 +424,8 @@ struct GpuSpatialRefinerExporter {
   }
 
   static void CRelease(SedonaSpatialRefiner* self) {
+    auto* rert_data = static_cast<private_data_t*>(self->private_data);
+    if (rert_data != nullptr) rert_data->payload.rdata->payload.rert_use(rert_data->payload.rert_slot);
     delete static_cast<private_data_t*>(self->private_data);
     self->private_data = nullptr;
   }
@@ -403,7 +434,7 @@ struct GpuSpatialRefinerExporter {
     auto* private_data = static_cast<private_data_t*>(self->private_data);
     auto* r_data = private_data->payload.rdata;
 
-    CUDA_CHECK(cudaSetDevice(r_data->payload.device_id));
+    r_data->payload.rert_use(private_data->payload.rert_slot);  // ReRT-Mux
     return *(private_data->payload.refiner);
   }
 };
@@ -420,6 +451,15 @@ int GpuSpatialRertProbePointWkb(struct SedonaFloatIndex2D* self,
   return GpuSpatialIndexFloat2DExporter::CRertProbePointWkb(self, context, runs,
                                                             run_points, n_runs, callback,
                                                             user_data);
+}
+
+// ReRT-Mux
+int GpuSpatialRertCudaContexts(void) { return gpuspatial::rert::CudaContextCount(); }
+
+// ReRT-Mux
+void GpuSpatialRertSetCudaContext(int slot) {
+  const int k = gpuspatial::rert::CudaContextCount();
+  gpuspatial::rert::CudaContexts::NextSlot() = slot < 0 ? 0 : slot % k;
 }
 
 // ReRT-Mux

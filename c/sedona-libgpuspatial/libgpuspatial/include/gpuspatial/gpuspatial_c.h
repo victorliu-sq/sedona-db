@@ -237,6 +237,16 @@ int GpuSpatialRertProbePointWkb(struct SedonaFloatIndex2D* self,
  *  between calls (gpu.rert_cache_index_reuse_refine_bvh, see relate/rert_refine_bvh.hpp)
  */
 void GpuSpatialRertSetReuseRefineBvh(bool enable);
+
+/** ReRT-Mux: the number of CUDA contexts of the process, RERT_CUDA_CONTEXTS in the environment (1 unless set;
+ *  see rt/rert_cuda_contexts.hpp)
+ */
+int GpuSpatialRertCudaContexts(void);
+
+/** ReRT-Mux: the CUDA context (0 .. GpuSpatialRertCudaContexts() - 1) of the indexes and refiners that the
+ *  calling thread creates from now on.  Every call on such an object runs in its context.
+ */
+void GpuSpatialRertSetCudaContext(int slot);
 #ifdef __cplusplus
 }
 #endif

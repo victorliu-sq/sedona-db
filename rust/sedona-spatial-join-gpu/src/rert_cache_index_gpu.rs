@@ -36,7 +36,8 @@ use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
 
 use crate::rert_cache_index::view_parts;
 
-/// Built sides kept at most; the oldest goes first.
+/// Built sides kept at most per CUDA context (RERT_CUDA_CONTEXTS: a build side is kept once in every context
+/// that a query used it in); the oldest goes first.
 const MAX_ENTRIES: usize = 4;
 
 /// (address of the WKB bytes, their length)
@@ -159,7 +160,7 @@ impl BuildSide {
             .map(|(data_id, id)| (id, data_id as u32))
             .collect();
         let mut cache = CACHE.lock();
-        if cache.len() >= MAX_ENTRIES {
+        if cache.len() >= MAX_ENTRIES * sedona_libgpuspatial::rert_cuda_contexts() {
             cache.remove(0);
         }
         cache.push(Entry {

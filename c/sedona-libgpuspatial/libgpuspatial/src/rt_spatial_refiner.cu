@@ -25,6 +25,7 @@
 
 #include "rt/shaders/shader_id.hpp"
 
+#include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
 #include "rmm/cuda_stream_pool.hpp"
 #include "rmm/exec_policy.hpp"
 
@@ -197,6 +198,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
       auto item = ArrowArrayViewGetBytesUnsafe(probe_array, row);
       rert_probe_key.Add(item.data.as_uint8, item.size_bytes);
     }
+    rert_probe_key.cuda_context = rert::CudaContexts::ThreadSlot();  // RERT_CUDA_CONTEXTS
     rert_probe_geoms = rert_probe_cache_t::instance().Find(rert_probe_key);
     if (rert_probe_geoms) rert_probe_cache_t::Log("hit", rert_probe_key);
   } else if (RertCacheProbeGeometriesMB() > 0) {

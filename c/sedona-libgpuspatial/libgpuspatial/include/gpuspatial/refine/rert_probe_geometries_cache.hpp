@@ -51,10 +51,12 @@ struct RertProbeGeometriesKey {
   uint64_t rows = 0;
   uint64_t bytes = 0;  // WKB bytes of the rows
   uint64_t hash = 0;   // of every row's address, length, and first and last 16 bytes
+  // the CUDA context the geometries are in (RERT_CUDA_CONTEXTS, rt/rert_cuda_contexts.hpp): the caller sets it
+  int cuda_context = 0;
 
   bool operator==(const RertProbeGeometriesKey& o) const {
     return first == o.first && last == o.last && rows == o.rows && bytes == o.bytes &&
-           hash == o.hash;
+           hash == o.hash && cuda_context == o.cuda_context;
   }
 
   // Adds one row, in row order.
@@ -86,7 +88,7 @@ struct RertProbeGeometriesKey {
 
 struct RertProbeGeometriesKeyHash {
   size_t operator()(const RertProbeGeometriesKey& k) const {
-    return static_cast<size_t>(k.hash ^ (k.rows * 0x9E3779B97F4A7C15ull));
+    return static_cast<size_t>(k.hash ^ ((k.rows + k.cuda_context) * 0x9E3779B97F4A7C15ull));
   }
 };
 

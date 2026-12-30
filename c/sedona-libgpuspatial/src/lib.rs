@@ -27,7 +27,10 @@ mod predicate;
 pub use error::GpuSpatialError;
 pub use options::GpuSpatialOptions;
 pub use predicate::GpuSpatialRelationPredicate;
-pub use sys::{rert_set_reuse_refine_bvh, GpuSpatialIndex, GpuSpatialRefiner};
+pub use sys::{
+    rert_cuda_contexts, rert_set_cuda_context, rert_set_reuse_refine_bvh, GpuSpatialIndex,
+    GpuSpatialRefiner,
+};
 
 #[cfg(gpu_available)]
 mod sys {
@@ -44,6 +47,17 @@ mod sys {
     /// between calls (gpu.rert_cache_index_reuse_refine_bvh; libgpuspatial relate/rert_refine_bvh.hpp)
     pub fn rert_set_reuse_refine_bvh(enable: bool) {
         unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertSetReuseRefineBvh(enable) }
+    }
+
+    /// ReRT-Mux: the number of CUDA contexts of the process (RERT_CUDA_CONTEXTS; libgpuspatial
+    /// rt/rert_cuda_contexts.hpp)
+    pub fn rert_cuda_contexts() -> usize {
+        unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertCudaContexts() as usize }
+    }
+
+    /// ReRT-Mux: the CUDA context of the indexes and refiners this thread creates from now on
+    pub fn rert_set_cuda_context(slot: usize) {
+        unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertSetCudaContext(slot as i32) }
     }
 
     /// Handles initialization of the GPU runtime.
@@ -213,6 +227,14 @@ mod sys {
 
     /// ReRT-Mux: nothing to set without the GPU library
     pub fn rert_set_reuse_refine_bvh(_enable: bool) {}
+
+    /// ReRT-Mux: one context without the GPU library
+    pub fn rert_cuda_contexts() -> usize {
+        1
+    }
+
+    /// ReRT-Mux: nothing to set without the GPU library
+    pub fn rert_set_cuda_context(_slot: usize) {}
 
     pub struct GpuSpatialIndex;
     pub struct GpuSpatialRefiner;
