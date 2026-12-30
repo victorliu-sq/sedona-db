@@ -1,12 +1,19 @@
-// ReRT-Mux: host side of the three-pass measurement (see rert_three_pass.cuh).  Off unless the environment has
-// RERT_THREE_PASS=<csv file>.  Then every RTEngine::Render call is serialized and runs its launch three times, each
-// timed from the launch call to the end of a cudaStreamSynchronize: shader disabled, probe, full.  One CSV line per
-// launch:
-//   micros,shader,dim_x,dim_y,dim_z,disabled_ms,probe_ms,full_ms,traces,is_calls,is_own_ring,segments
-// The last four are -1 unless RERT_THREE_PASS_STATS=1 and the launch is a point-in-polygon one (rert_three_pass.cuh).
-// With RERT_THREE_PASS_REPEAT=n the two disabled passes run n times before the full one (one line each, the full
-// time on the last).  The shares are, as in Re-RTBench: ray generation = probe / full, traversal = (disabled - probe)
-// / full, shader = (full - disabled) / full.
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
 #pragma once
 // ReRT-Mux: RERT_LAUNCH_GATE=<microseconds>, a gate that keeps OptiX calls and ordinary CUDA work apart.
 //
@@ -34,6 +41,10 @@ class LaunchGate {
     return gate;
   }
   bool enabled() const { return max_wait_us_ > 0; }
+  using clock = std::chrono::steady_clock;
+  static long long since(clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t).count();
+  }
 
   // In the ordinary room for its lifetime; nested scopes of one thread count once.
   class OrdinaryScope {
@@ -55,9 +66,11 @@ class LaunchGate {
       if (!Get().enabled()) return;
       if (was_ordinary_) Get().LeaveOrdinary();
       Get().EnterOptix();
+      entered_ = clock::now();
     }
     ~OptixScope() {
       if (!Get().enabled()) return;
+      if (Get().stats_) Get().optix_in_ns_ += since(entered_);
       Get().LeaveOptix();
       if (was_ordinary_) Get().EnterOrdinary();
     }
@@ -66,6 +79,7 @@ class LaunchGate {
 
    private:
     bool was_ordinary_;
+    std::chrono::steady_clock::time_point entered_;
   };
 
  private:
@@ -79,19 +93,17 @@ class LaunchGate {
     if (enabled() && stats_) {
       std::fprintf(stderr,
                    "rert_launch_gate: optix calls %llu, of them entered after the wait limit %llu, "
-                   "waited for the ordinary room %.1f ms in all; waited to enter the ordinary room %.1f ms in all\n",
+                   "waited for the ordinary room %.1f ms in all; inside the optix calls %.1f ms in all; waited to enter the "
+                   "ordinary room %.1f ms in all\n",
                    static_cast<unsigned long long>(optix_calls_.load()),
                    static_cast<unsigned long long>(timeouts_.load()), optix_wait_ns_.load() / 1e6,
+                   optix_in_ns_.load() / 1e6,
                    ordinary_wait_ns_.load() / 1e6);
     }
   }
   static int& depth() {
     thread_local int d = 0;
     return d;
-  }
-  using clock = std::chrono::steady_clock;
-  static long long since(clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t).count();
   }
   void EnterOrdinary() {
     const auto t0 = clock::now();
@@ -131,7 +143,7 @@ class LaunchGate {
   int optix_in_ = 0;
   int optix_waiting_ = 0;
   std::atomic<unsigned long long> optix_calls_{0}, timeouts_{0};
-  std::atomic<long long> optix_wait_ns_{0}, ordinary_wait_ns_{0};
+  std::atomic<long long> optix_wait_ns_{0}, ordinary_wait_ns_{0}, optix_in_ns_{0};
 };
 
 }  // namespace rert
