@@ -105,42 +105,23 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
                       });
     boxes = reinterpret_cast<const float*>(thick.data());
   }
-  cuBQL::BuildConfig config(CoreDispatch::Get().leaf());
-  if (CoreDispatch::Get().sah()) config.enableSAH();
+  // one box a leaf (cuBQL's default); the tree goes straight into the index's own buffers, so there is nothing
+  // to copy or free
   cuBQL::BinaryBVH<float, 3> bvh;
-  const auto* cubql_boxes = reinterpret_cast<const cuBQL::box3f*>(boxes);
-  const int radix = CoreDispatch::Get().radix();
-  if (radix == 64) {
-    cuBQL::cuda::radixBuilder<uint64_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
-  } else if (radix == 32) {
-    cuBQL::cuda::radixBuilder<uint32_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
-  } else if (CoreDispatch::Get().sah()) {
-    cuBQL::gpuBuilder(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
-  } else {
-    cuBQL::cuda::BvhStorage storage;
-    storage.nodes = [&](size_t nodes) -> void* {
-      index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * nodes, stream);
-      return index.nodes.data();
-    };
-    storage.primIDs = [&](size_t prims) -> void* {
-      index.prim_ids.resize(prims, stream);
-      return index.prim_ids.data();
-    };
-    cuBQL::cuda::sizeAdaptiveBuilder(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value(),
-                                     cuBQL::defaultGpuMemResource(), storage);
-    index.n_nodes = bvh.numNodes;
-    stream.synchronize();
-    return;  // the tree is in the index's own buffers: nothing to copy or free
-  }
-  index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * bvh.numNodes, stream);
-  index.prim_ids.resize(bvh.numPrims, stream);
-  cudaMemcpyAsync(index.nodes.data(), bvh.nodes, index.nodes.size(), cudaMemcpyDeviceToDevice,
-                  stream.value());
-  cudaMemcpyAsync(index.prim_ids.data(), bvh.primIDs, sizeof(uint32_t) * bvh.numPrims,
-                  cudaMemcpyDeviceToDevice, stream.value());
+  cuBQL::cuda::BvhStorage storage;
+  storage.nodes = [&](size_t nodes) -> void* {
+    index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * nodes, stream);
+    return index.nodes.data();
+  };
+  storage.primIDs = [&](size_t prims) -> void* {
+    index.prim_ids.resize(prims, stream);
+    return index.prim_ids.data();
+  };
+  cuBQL::cuda::sizeAdaptiveBuilder(bvh, reinterpret_cast<const cuBQL::box3f*>(boxes), static_cast<uint32_t>(n),
+                                   cuBQL::BuildConfig(), stream.value(), cuBQL::defaultGpuMemResource(),
+                                   storage);
   index.n_nodes = bvh.numNodes;
   stream.synchronize();
-  cuBQL::cuda::free(bvh, stream.value());
 }
 
 template <typename BOX_T>

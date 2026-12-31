@@ -36,9 +36,6 @@
 // SMs while fewer than RERT_SM_TRAVERSAL_SM_SLOTS (default 1) are there, else to the RT cores.  The rule sees
 // only the size of a step and what is running, not which query it belongs to.
 //
-// RERT_SM_TRAVERSAL_LEAF=<n> (default 0: cuBQL's own default, 1): the builder stops splitting at n boxes.
-// RERT_SM_TRAVERSAL_BUILD=sah: cuBQL's SAH builder instead of its sizeAdaptiveBuilder (index/rert_sm_index.cuh).
-//   =radix / =radix32: cuBQL's Morton code builder, with keys of 64 / 32 bits.
 // RERT_SM_TRAVERSAL_STATS=1: at exit, per step, how many went where and why.
 // RERT_SM_TRAVERSAL_LOG=<file>: one line per step when it ends:
 //   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms
@@ -104,9 +101,6 @@ class CoreDispatch {
   bool enabled(Stage stage) const { return mode_ != 0 && (stages_ & (1 << stage)) != 0; }
   // true when RERT_SM_TRAVERSAL_LOG is written: callers then wait for the device where a Phase ends
   bool logged() const { return log_ != nullptr; }
-  int leaf() const { return leaf_; }
-  bool sah() const { return sah_; }
-  int radix() const { return radix_; }  // 0: not the Morton code builder; else the bits of its keys
 
   // One step of `rays` rays: where it runs, for the lifetime of the ticket.
   class Ticket {
@@ -187,11 +181,6 @@ class CoreDispatch {
     min_rays_ = static_cast<size_t>(env("RERT_SM_TRAVERSAL_MIN_RAYS", 100000));
     rt_slots_ = static_cast<int>(env("RERT_SM_TRAVERSAL_RT_SLOTS", 1));
     sm_slots_ = static_cast<int>(env("RERT_SM_TRAVERSAL_SM_SLOTS", 1));
-    leaf_ = static_cast<int>(env("RERT_SM_TRAVERSAL_LEAF", 0));
-    const char* b = std::getenv("RERT_SM_TRAVERSAL_BUILD");
-    sah_ = b != nullptr && std::strcmp(b, "sah") == 0;
-    if (b != nullptr && std::strcmp(b, "radix") == 0) radix_ = 64;
-    if (b != nullptr && std::strcmp(b, "radix32") == 0) radix_ = 32;
     stats_ = env("RERT_SM_TRAVERSAL_STATS", 0) != 0;
     const char* log = std::getenv("RERT_SM_TRAVERSAL_LOG");
     if (log != nullptr && log[0] != '\0') {
@@ -235,9 +224,8 @@ class CoreDispatch {
   int mode_ = 0;  // 0 RT cores only, 1 SMs only, 2 mixed
   int stages_ = (1 << kFilter) | (1 << kRefine);
   size_t min_rays_ = 100000;
-  int rt_slots_ = 1, sm_slots_ = 1, leaf_ = 0;
-  bool sah_ = false, stats_ = false;
-  int radix_ = 0;
+  int rt_slots_ = 1, sm_slots_ = 1;
+  bool stats_ = false;
   std::mutex mutex_;
   int rt_in_ = 0, sm_in_ = 0;
   std::atomic<unsigned long long> steps_[2][kWhyCount] = {};
