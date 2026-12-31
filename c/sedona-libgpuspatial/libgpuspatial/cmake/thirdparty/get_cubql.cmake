@@ -16,11 +16,21 @@
 # under the License.
 
 # ReRT-Mux: cuBQL (a header-only BVH library for CUDA), for RERT_SM_TRAVERSAL (index/rert_sm_index.cuh).
+#
+# The revision is the one RT-Benchmarks uses: the fork victorliu-sq/cuBQL (private, so fetched over SSH) with
+# RT-Benchmarks' patch 0003 on top.  The patch makes the two BinaryBVH ray traversals replace a zero direction
+# component by 1e-20, as the WideBVH ones already do: without it a ray whose origin lies on a box's boundary
+# along an axis it does not move on computes 0 * inf = NaN in the slab test and misses the box.
 include(FetchContent)
+set(RERT_CUBQL_PATCH
+    ${CMAKE_CURRENT_LIST_DIR}/patches/rert-cubql-binary-ray-zero-direction.patch)
 # Headers only: SOURCE_SUBDIR names a directory without a CMakeLists.txt, so cuBQL's own targets are not added.
+# The patch step restores the file first, so that running it again does not fail.
 FetchContent_Declare(cubql
-                     GIT_REPOSITORY https://github.com/ingowald/cuBQL.git
-                     GIT_TAG d2e62a39b83c1b8ca72c266703fdc0dfdcb67952
+                     GIT_REPOSITORY git@github.com:victorliu-sq/cuBQL.git
+                     GIT_TAG 2ab3ac474a34e4aa800fad2c5f2b744d258ae534
+                     PATCH_COMMAND git checkout -- cuBQL/traversal/rayQueries.h
+                     COMMAND git apply ${RERT_CUBQL_PATCH}
                      SOURCE_SUBDIR rert-headers-only)
 FetchContent_MakeAvailable(cubql)
 set(RERT_CUBQL_INCLUDE_DIR ${cubql_SOURCE_DIR})

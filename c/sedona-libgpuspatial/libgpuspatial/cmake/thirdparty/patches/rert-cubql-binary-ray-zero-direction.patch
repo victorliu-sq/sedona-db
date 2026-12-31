@@ -1,0 +1,36 @@
+--- a/cuBQL/traversal/rayQueries.h
++++ b/cuBQL/traversal/rayQueries.h
+@@ -335,6 +335,16 @@
+     };
+     node_admin_t traversalStack[stackDepth], *stackPtr = traversalStack;
+     node_admin_t node = bvh.nodes[0].admin;
++    // A zero direction component makes rayIntersectsBox compute
++    // (box.lower - ray.origin) * inf = 0 * inf = NaN when the origin lies on
++    // that slab's boundary, and the box is dropped: a point probe (direction
++    // (0,0,1), as LibRTS / RT-DBSCAN issue) misses every box whose x or y
++    // bound equals the point's.  The WideBVH traversals below already
++    // replace a zero component by 1e-20; do the same here (RT-Benchmarks
++    // deps patch 0003, 2026-09-25).
++    if (ray.direction.x == (T)0) ray.direction.x = T(1e-20);
++    if (ray.direction.y == (T)0) ray.direction.y = T(1e-20);
++    if (ray.direction.z == (T)0) ray.direction.z = T(1e-20);
+     // ------------------------------------------------------------------
+     // traverse until there's nothing left to traverse:
+     // ------------------------------------------------------------------
+@@ -409,6 +419,16 @@
+     };
+     node_admin_t traversalStack[stackDepth], *stackPtr = traversalStack;
+     node_admin_t node = bvh.nodes[0].admin;
++    // A zero direction component makes rayIntersectsBox compute
++    // (box.lower - ray.origin) * inf = 0 * inf = NaN when the origin lies on
++    // that slab's boundary, and the box is dropped: a point probe (direction
++    // (0,0,1), as LibRTS / RT-DBSCAN issue) misses every box whose x or y
++    // bound equals the point's.  The WideBVH traversals below already
++    // replace a zero component by 1e-20; do the same here (RT-Benchmarks
++    // deps patch 0003, 2026-09-25).
++    if (ray.direction.x == (T)0) ray.direction.x = T(1e-20);
++    if (ray.direction.y == (T)0) ray.direction.y = T(1e-20);
++    if (ray.direction.z == (T)0) ray.direction.z = T(1e-20);
+ 
+     while (true) {
+       while (true) {
