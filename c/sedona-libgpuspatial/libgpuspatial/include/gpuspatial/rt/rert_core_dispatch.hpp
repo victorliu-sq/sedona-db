@@ -158,6 +158,8 @@ class CoreDispatch {
     return place;
   }
   bool enabled() const { return mode_ != 0; }
+  // RERT_SM_TRAVERSAL=sm: every step that can run on the SMs does
+  bool sm_only() const { return mode_ == 1; }
   // true when steps of this kind can be sent to the SMs, so the second BVH is needed
   bool enabled(Stage stage) const { return mode_ != 0 && (stages_ & (1 << stage)) != 0; }
   // true when RERT_SM_TRAVERSAL_LOG is written: callers then wait for the device where a Phase ends

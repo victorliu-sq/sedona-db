@@ -434,6 +434,10 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
 #endif
   SpatialIndexContext ctx;
   auto stream = rert_stream();
+  // ReRT-Mux: RERT_SM_GROUPS, a probe whose filter runs on the SMs issues everything on a stream of its group
+  rert::SmGroups::Call rert_call(n_rects, rert_sm_ != nullptr &&
+                                              rert::CoreDispatch::Get().enabled(rert::CoreDispatch::kFilter));
+  if (rert_call.on()) stream = decltype(stream)(rert_call.stream());
   // Bug fix (upstream-bugfix-probe-on-default-stream): the context's stream was never set, so the launch, its
   // parameters, the result queue and the point refinement of every probe were issued on CUDA's default stream,
   // which waits for every other stream of the process and makes them wait.

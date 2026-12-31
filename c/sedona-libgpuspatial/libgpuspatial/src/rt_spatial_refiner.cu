@@ -18,6 +18,7 @@
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_sm_groups.hpp"  // ReRT-Mux
 #include "gpuspatial/loader/parallel_wkb_loader.hpp"
 #include "gpuspatial/refine/rert_probe_geometries_cache.hpp"  // ReRT-Mux
 #include "gpuspatial/refine/rt_spatial_refiner.cuh"
@@ -186,6 +187,9 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
 #endif
   SpatialRefinerContext ctx;
   ctx.cuda_stream = rert_stream();
+  // ReRT-Mux: RERT_SM_GROUPS, a refinement on the SMs issues everything on a stream of its group
+  rert::SmGroups::Call rert_call(len, rert::CoreDispatch::Get().enabled(rert::CoreDispatch::kRefine));
+  if (rert_call.on()) ctx.cuda_stream = rmm::cuda_stream_view(rert_call.stream());
   std::optional<rert::LaunchStats::Step> rert_stats;  // ReRT-Mux: RERT_LAUNCH_STATS
   rert_stats.emplace("refine.load", ctx.cuda_stream.value());
 

@@ -35,11 +35,17 @@
 // step that waits counts as on the large group for the second line of the rule.
 //
 // How a step gets to its group: its kernels are issued on a stream of the group's green context
-// (cuGreenCtxStreamCreate).  The calling thread keeps its CUDA context and the device memory is the same.  What
-// else a query does on the device is not a step: it stays on the caller's stream and may use every SM.  A Lease
+// (cuGreenCtxStreamCreate).  The calling thread keeps its CUDA context and the device memory is the same.  A Lease
 // waits for the caller's stream first (the step's inputs were issued there) and for the group's stream when it
 // ends (what follows on the caller's stream reads the step's results).  Steps that are in a group at the same
 // time each have a stream of their own, as they have without groups.
+//
+// What else a call does on the device (copies, sorts, counts: many small kernels around its steps) goes on a
+// stream of a group as well, see Call: of the small group for a call of at most kSmallStepMax boxes or pairs, of
+// the large group for a larger one.  On a stream of the thread's own context that work could use every SM, the
+// small group's too, and waited behind the large steps like a small step without groups.  Only with
+// RERT_SM_TRAVERSAL=sm, where no step of the call is an OptiX launch (OptiX cannot use a green context's stream).
+// The build side of a join stays on a stream of the thread's context: it builds an OptiX BVH.
 //
 // Unset or 0: no groups; a Lease hands back the caller's stream and waits for nothing.
 // Not for use with RERT_CUDA_CONTEXTS: the groups belong to the device's primary context.
@@ -109,6 +115,33 @@ class SmGroups {
     uint32_t sms_ = 0;
   };
 
+  // One call of a join into the library whose steps all run on the SMs (a probe of n boxes, a refinement of n
+  // candidate pairs): a stream of its group for everything the call issues, for the lifetime of the object.
+  // on() is false without groups, without RERT_SM_TRAVERSAL=sm, or when on_sms is false: the caller keeps its
+  // own stream.
+  class Call {
+   public:
+    Call(size_t n, bool on_sms) {
+      auto& groups = Get();
+      if (!on_sms || !groups.enabled() || !CoreDispatch::Get().sm_only()) return;
+      groups.PlaceCall(n, *this);
+    }
+    ~Call() {
+      if (group_ == kNone) return;
+      cudaStreamSynchronize(own_);
+      Get().ReturnCall(*this);
+    }
+    Call(const Call&) = delete;
+    Call& operator=(const Call&) = delete;
+    bool on() const { return group_ != kNone; }
+    cudaStream_t stream() const { return own_; }
+
+   private:
+    friend class SmGroups;
+    int group_ = kNone;
+    cudaStream_t own_ = nullptr;
+  };
+
  private:
   SmGroups() {
     const char* v = std::getenv("RERT_SM_GROUPS");
@@ -169,19 +202,32 @@ class SmGroups {
       large_running_++;
       turn_.notify_all();  // a second place may be free for the next one
     }
-    auto& idle = idle_streams_[lease.group_];
-    if (idle.empty()) {
-      CUstream stream;
-      Check(cuGreenCtxStreamCreate(&stream, green_[lease.group_], CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS,
-            "cuGreenCtxStreamCreate");
-      lease.own_ = reinterpret_cast<cudaStream_t>(stream);
-    } else {
-      lease.own_ = idle.back();
-      idle.pop_back();
-    }
+    lease.own_ = TakeStream(lease.group_);
     lease.sms_ = sms_[lease.group_];
     CoreDispatch::StepPlace() =
         lease.large_step_ ? "sm_large" : lease.group_ == kLarge ? "sm_large_idle" : "sm_small";
+  }
+  cudaStream_t TakeStream(int group) {  // with mutex_ held
+    auto& idle = idle_streams_[group];
+    if (idle.empty()) {
+      CUstream stream;
+      Check(cuGreenCtxStreamCreate(&stream, green_[group], CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS,
+            "cuGreenCtxStreamCreate");
+      return reinterpret_cast<cudaStream_t>(stream);
+    }
+    cudaStream_t stream = idle.back();
+    idle.pop_back();
+    return stream;
+  }
+  void PlaceCall(size_t n, Call& call) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!made_) Make();
+    call.group_ = n > kSmallStepMax ? kLarge : kSmall;
+    call.own_ = TakeStream(call.group_);
+  }
+  void ReturnCall(Call& call) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    idle_streams_[call.group_].push_back(call.own_);
   }
   void Return(Lease& lease) {
     std::lock_guard<std::mutex> lock(mutex_);
