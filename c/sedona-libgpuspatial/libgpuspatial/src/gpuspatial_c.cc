@@ -20,6 +20,7 @@
 #include "gpuspatial/index/spatial_index.hpp"
 #include "gpuspatial/mem/memory_manager.hpp"
 #include "gpuspatial/refine/rt_spatial_refiner.hpp"
+#include "gpuspatial/rt/rert_core_dispatch.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/mem/rert_elastic_memory.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_contexts.hpp"
@@ -152,6 +153,7 @@ struct GpuSpatialIndexFloat2DExporter {
     std::unique_ptr<spatial_index_t> index;
     runtime_data_t* rdata;
     int rert_slot = 0;  // ReRT-Mux: the CUDA context this index lives in
+    uint64_t rert_join = 0;  // ReRT-Mux: its join, for RERT_SM_TRAVERSAL_LOG
   };
 
   struct ResultBuffer {
@@ -174,6 +176,8 @@ struct GpuSpatialIndexFloat2DExporter {
     auto* rdata = static_cast<runtime_data_t*>(config->runtime->private_data);
 
     gpuspatial::RTSpatialIndexConfig index_config;
+    // ReRT-Mux: RERT_SM_TRAVERSAL_LOG, a line for the making of an index (its join is known once it is made)
+    gpuspatial::rert::CoreDispatch::Section rert_section("index.create", 0);
 
     const int rert_slot = gpuspatial::rert::CudaContexts::NextSlot();  // ReRT-Mux
     index_config.rt_engine = rdata->payload.rert_engine(rert_slot);
@@ -188,6 +192,8 @@ struct GpuSpatialIndexFloat2DExporter {
     rdata->payload.rert_use(rert_slot);
 
     auto uniq_index = gpuspatial::CreateRTSpatialIndex<float, 2>(index_config);
+    const uint64_t rert_join = gpuspatial::rert::CoreDispatch::LastJoinOfThread();  // ReRT-Mux
+    gpuspatial::rert::CoreDispatch::ThreadJoin() = rert_join;
 
     out->clear = &CClear;
     out->create_context = &CCreateContext;
@@ -199,7 +205,7 @@ struct GpuSpatialIndexFloat2DExporter {
     out->context_get_last_error = &CContextGetLastError;
     out->release = &CRelease;
     out->private_data =
-        new private_data_t{Payload{std::move(uniq_index), rdata, rert_slot}, ""};
+        new private_data_t{Payload{std::move(uniq_index), rdata, rert_slot, rert_join}, ""};
   }
 
   static void CCreateContext(struct SedonaSpatialIndexContext* context) {
@@ -212,6 +218,8 @@ struct GpuSpatialIndexFloat2DExporter {
   }
 
   static int CClear(self_t* self) {
+    gpuspatial::rert::CoreDispatch::Section rert_section(  // ReRT-Mux: RERT_SM_TRAVERSAL_LOG
+        "index.clear", static_cast<private_data_t*>(self->private_data)->payload.rert_join);
     return SafeExecute(static_cast<private_data_t*>(self->private_data),
                        [=] { use_index(self).Clear(); });
   }
@@ -318,6 +326,8 @@ struct GpuSpatialIndexFloat2DExporter {
 
   static void CRelease(self_t* self) {
     auto* rert_data = static_cast<private_data_t*>(self->private_data);
+    gpuspatial::rert::CoreDispatch::Section rert_section(  // ReRT-Mux: RERT_SM_TRAVERSAL_LOG
+        "index.release", rert_data != nullptr ? rert_data->payload.rert_join : 0);
     if (rert_data != nullptr) rert_data->payload.rdata->payload.rert_use(rert_data->payload.rert_slot);
     delete static_cast<private_data_t*>(self->private_data);
     self->private_data = nullptr;
@@ -349,6 +359,7 @@ struct GpuSpatialRefinerExporter {
     nanoarrow::UniqueArrayView build_array_view;
     runtime_data_t* rdata;
     int rert_slot = 0;  // ReRT-Mux: the CUDA context this refiner lives in
+    uint64_t rert_join = 0;  // ReRT-Mux: its join, for RERT_SM_TRAVERSAL_LOG
   };
   using private_data_t = GpuSpatialWrapper<Payload>;
 
@@ -357,6 +368,10 @@ struct GpuSpatialRefinerExporter {
     auto* rdata = static_cast<runtime_data_t*>(config->runtime->private_data);
 
     gpuspatial::RTSpatialRefinerConfig refiner_config;
+    // ReRT-Mux: RERT_SM_TRAVERSAL_LOG, a line for the making of a refiner (made after its join's index, by the
+    // same thread)
+    const uint64_t rert_join = gpuspatial::rert::CoreDispatch::LastJoinOfThread();
+    gpuspatial::rert::CoreDispatch::Section rert_section("refiner.create", rert_join);
 
     const int rert_slot = gpuspatial::rert::CudaContexts::NextSlot();  // ReRT-Mux
     refiner_config.rt_engine = rdata->payload.rert_engine(rert_slot);
@@ -382,10 +397,12 @@ struct GpuSpatialRefinerExporter {
     out->get_last_error = &CGetLastError;
     out->release = &CRelease;
     out->private_data = new private_data_t{
-        Payload{std::move(refiner), nanoarrow::UniqueArrayView(), rdata, rert_slot}, ""};
+        Payload{std::move(refiner), nanoarrow::UniqueArrayView(), rdata, rert_slot, rert_join}, ""};
   }
 
   static int CClear(SedonaSpatialRefiner* self) {
+    gpuspatial::rert::CoreDispatch::Section rert_section(  // ReRT-Mux: RERT_SM_TRAVERSAL_LOG
+        "refiner.clear", static_cast<private_data_t*>(self->private_data)->payload.rert_join);
     return SafeExecute(static_cast<private_data_t*>(self->private_data),
                        [&] { use_refiner(self).Clear(); });
   }
@@ -465,6 +482,8 @@ struct GpuSpatialRefinerExporter {
 
   static void CRelease(SedonaSpatialRefiner* self) {
     auto* rert_data = static_cast<private_data_t*>(self->private_data);
+    gpuspatial::rert::CoreDispatch::Section rert_section(  // ReRT-Mux: RERT_SM_TRAVERSAL_LOG
+        "refiner.release", rert_data != nullptr ? rert_data->payload.rert_join : 0);
     if (rert_data != nullptr) rert_data->payload.rdata->payload.rert_use(rert_data->payload.rert_slot);
     delete static_cast<private_data_t*>(self->private_data);
     self->private_data = nullptr;

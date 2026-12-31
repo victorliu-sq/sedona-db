@@ -48,7 +48,9 @@
 // One more kind of line (why = section, where = lib) for every call of a join into this library and for the
 // parts of a refinement, see Section: step = index.push_build | index.finish_building | index.decode_point_wkb |
 // index.probe | refiner.push_build | refiner.finish_building | refiner.refine | refiner.refine.load |
-// refiner.refine.evaluate | refiner.refine.copy_result | refiner.refine_pipelined.  join: the join the line's
+// refiner.refine.evaluate | refiner.refine.copy_result | refiner.refine_pipelined, and (gpuspatial_c.cc) for the
+// making, clearing and releasing of an index and of a refiner: index.create | index.clear | index.release |
+// refiner.create | refiner.clear | refiner.release.  join: the join the line's
 // thread was working for (a number per index, from 1; 0: none), thread: a number per thread, from 1.  With these
 // a join's time is the sum of three parts on the clock: in a step, elsewhere in the library, outside it.
 #include <atomic>
