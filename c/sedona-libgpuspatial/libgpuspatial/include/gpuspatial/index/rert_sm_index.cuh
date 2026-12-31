@@ -30,6 +30,7 @@
 // thread per indexed point; one thread per probe box would have to go through all the points a large box covers).
 // The nodes are copied into RMM buffers of the index, so they live and are freed like its other device data.
 // Include from one .cu file only, after defining CUBQL_GPU_BUILDER_IMPLEMENTATION.
+#include "gpuspatial/index/rert_sm_build.cuh"
 #include "gpuspatial/index/rert_sm_bvh.hpp"
 #include "gpuspatial/index/rert_sm_query.cuh"
 #include "gpuspatial/rt/rert_core_dispatch.hpp"
@@ -112,8 +113,10 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
     cuBQL::cuda::radixBuilder<uint64_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
   } else if (radix == 32) {
     cuBQL::cuda::radixBuilder<uint32_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
-  } else {
+  } else if (CoreDispatch::Get().sah()) {
     cuBQL::gpuBuilder(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
+  } else {
+    SmBuildTree(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
   }
   index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * bvh.numNodes, stream);
   index.prim_ids.resize(bvh.numPrims, stream);
