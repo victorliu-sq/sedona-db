@@ -28,6 +28,12 @@
 // The rule sees the size of a step and what is running, not which query the step belongs to.  A step is not cut
 // into parts, and the groups do not change.
 //
+// RERT_SM_LARGE_STEPS=<k>: at most k steps of the first kind on the large group at a time; a further one waits,
+// and of those that wait the one with the fewest boxes or rays goes next.  Each such step can fill the SMs of
+// the group by itself, so steps that are there together only share them and all end late; one after the other,
+// with the same work, they end earlier on average, most so with the shortest first.  Unset or 0: no limit.  A
+// step that waits counts as on the large group for the second line of the rule.
+//
 // How a step gets to its group: its kernels are issued on a stream of the group's green context
 // (cuGreenCtxStreamCreate).  The calling thread keeps its CUDA context and the device memory is the same.  What
 // else a query does on the device is not a step: it stays on the caller's stream and may use every SM.  A Lease
@@ -47,9 +53,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -104,6 +113,8 @@ class SmGroups {
   SmGroups() {
     const char* v = std::getenv("RERT_SM_GROUPS");
     small_sms_ = v != nullptr ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 0;
+    const char* k = std::getenv("RERT_SM_LARGE_STEPS");
+    large_limit_ = k != nullptr ? std::max(0, std::atoi(k)) : 0;
   }
   static void Check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string("RERT_SM_GROUPS: ") + what + " failed");
@@ -140,11 +151,24 @@ class SmGroups {
     made_ = true;
   }
   void Place(size_t n, Lease& lease) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     if (!made_) Make();
     lease.large_step_ = n > kSmallStepMax;
     lease.group_ = lease.large_step_ || large_steps_ == 0 ? kLarge : kSmall;
     if (lease.large_step_) large_steps_++;
+    if (lease.large_step_ && large_limit_ > 0) {
+      // its turn: a place is free and no step that waits is smaller (of equal ones, the one that came first)
+      const auto me = waiting_.emplace(n, ++arrivals_).first;
+      if (large_running_ >= large_limit_ || waiting_.begin() != me) {
+        const auto start = std::chrono::steady_clock::now();
+        const int ahead = large_running_;
+        turn_.wait(lock, [&] { return large_running_ < large_limit_ && waiting_.begin() == me; });
+        CoreDispatch::Get().LogWait(start, n, ahead);
+      }
+      waiting_.erase(me);
+      large_running_++;
+      turn_.notify_all();  // a second place may be free for the next one
+    }
     auto& idle = idle_streams_[lease.group_];
     if (idle.empty()) {
       CUstream stream;
@@ -162,6 +186,10 @@ class SmGroups {
   void Return(Lease& lease) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (lease.large_step_) large_steps_--;
+    if (lease.large_step_ && large_limit_ > 0) {
+      large_running_--;
+      turn_.notify_all();
+    }
     idle_streams_[lease.group_].push_back(lease.own_);
   }
 
@@ -171,6 +199,11 @@ class SmGroups {
   CUgreenCtx green_[2] = {};
   uint32_t sms_[2] = {};
   int large_steps_ = 0;                        // steps of more than kSmallStepMax that are on the large group
+  int large_limit_ = 0;                        // RERT_SM_LARGE_STEPS; 0: no limit
+  int large_running_ = 0;                      // of large_steps_, those that have had their turn
+  std::set<std::pair<size_t, uint64_t>> waiting_;  // (size, arrival) of those that wait for it
+  uint64_t arrivals_ = 0;
+  std::condition_variable turn_;
   std::vector<cudaStream_t> idle_streams_[2];  // streams of each group that no step is using
 };
 
