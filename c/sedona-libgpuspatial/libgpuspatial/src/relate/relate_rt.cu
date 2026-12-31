@@ -1025,7 +1025,8 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
                                cudaMemcpyHostToDevice, stream.value()));
 
     rert_scope.WalkBegins();  // ReRT-Mux
-    if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params, THREADS_PER_PAIR); else  // ReRT-Mux
+    if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params,  // ReRT-Mux
+        detail::RertSmThreadsPerPair(ids_size_batch, THREADS_PER_PAIR)); else
     rt_engine_->Render(
         stream, GetPolygonPolygonQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), THREADS_PER_PAIR, 1},
@@ -1162,7 +1163,8 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
                                cudaMemcpyHostToDevice, stream.value()));
 
     rert_scope.WalkBegins();  // ReRT-Mux
-    if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params, THREADS_PER_PAIR); else  // ReRT-Mux
+    if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params,  // ReRT-Mux
+        detail::RertSmThreadsPerPair(ids_size_batch, THREADS_PER_PAIR)); else
     rt_engine_->Render(
         stream, GetMultiPolygonPolygonQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), THREADS_PER_PAIR, 1},

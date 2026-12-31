@@ -58,6 +58,9 @@
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
 
+#include <cuda.h>
+
+#include <algorithm>
 #include <optional>
 #include <type_traits>
 
@@ -116,6 +119,32 @@ void RertSmForEach(const rmm::cuda_stream_view& stream, uint32_t n, F f) {
   if (n == 0) return;
   RertSmForEachKernel<<<(n + block - 1) / block, block, 0, stream.value()>>>(n, f);
   CUDA_CHECK(cudaGetLastError());
+}
+
+// How many threads share a pair in the polygon x polygon and polygon x multi-polygon kernels.  The shaders'
+// launch gives every pair shader_threads (THREADS_PER_PAIR, 32), of which a polygon of a few edges uses a few.
+// On the SMs the unused threads still have to be started, and with many pairs the kernel is far more threads
+// than the SMs hold at once (Q9 on an L4: 20,080 pairs, 642,560 threads, 89,088 at once; 4.7 ms, against
+// 1.1 ms with 4 threads a pair).  So a pair gets the shaders' number of threads only as long as the SMs hold
+// all the kernel's threads at once, and fewer, down to one, with more pairs.
+// The SMs are those of the calling thread's context, asked at every launch: a context made from a green
+// context has a part of the device's SMs, and a thread may change its context between launches.
+inline uint32_t RertSmThreadsPerPair(size_t pairs, uint32_t shader_threads) {
+  if (pairs == 0) return shader_threads;
+  int device = 0, sms = 0, threads_per_sm = 0;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&threads_per_sm, cudaDevAttrMaxThreadsPerMultiProcessor, device));
+  CUcontext context = nullptr;
+  CUdevResource resource{};
+  if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && context != nullptr &&
+      cuCtxGetDevResource(context, &resource, CU_DEV_RESOURCE_TYPE_SM) == CUDA_SUCCESS &&
+      resource.sm.smCount > 0) {
+    sms = static_cast<int>(resource.sm.smCount);
+  } else {
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+  }
+  const size_t at_once = static_cast<size_t>(sms) * static_cast<size_t>(threads_per_sm);
+  return static_cast<uint32_t>(std::min<size_t>(shader_threads, std::max<size_t>(1, at_once / pairs)));
 }
 
 // The point-in-polygon ray of the shaders, from (x, y) on plane z along +x for tmax, as the box it sweeps.  The
@@ -337,7 +366,8 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
       });
 }
 
-// polygon x polygon: num_threads threads share a pair, as the launch's second dimension does
+// polygon x polygon: num_threads threads share a pair, as the launch's second dimension does (how many:
+// RertSmThreadsPerPair)
 template <typename POINT_T, typename INDEX_T>
 void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& index,
                   const LaunchParamsPolygonPolygonQuery<POINT_T, INDEX_T>& params,
