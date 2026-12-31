@@ -123,7 +123,7 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
   index.Clear(stream);
   index.n_boxes = static_cast<uint32_t>(n);
   if (n < 2) return;  // nothing to walk, see index/rert_sm_query.cuh
-  SmGroups::Lease lease(stream, n);  // RERT_SM_GROUPS: the build goes on a stream of its group of SMs
+  SmGroups::Lease lease(stream, n, true);  // RERT_SM_GROUPS: the build goes on a stream of its group of SMs
   stream = lease.stream();
   rmm::device_uvector<cuBQL::box3f> thick(thicken ? n : 0, stream);
   if (thicken) {

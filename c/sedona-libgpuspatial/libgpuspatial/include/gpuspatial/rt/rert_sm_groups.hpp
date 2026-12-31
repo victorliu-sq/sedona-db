@@ -28,6 +28,9 @@
 // The rule sees the size of a step and what is running, not which query the step belongs to.  A step is not cut
 // into parts, and the groups do not change.
 //
+// RERT_SM_BUILDS_WITH_SMALL=1 (a trial): a tree build of any size is placed like a small step.  A build is a
+// chain of short kernels, each of which the thread waits for; a large walk is one long kernel.  On the same SMs
+// every kernel of the chain waits behind the long kernels of the other queries.
 // RERT_SM_LARGE_STEPS=<k>: at most k steps of the first kind on the large group at a time; a further one waits,
 // and of those that wait the one with the fewest boxes or rays goes next.  Each such step can fill the SMs of
 // the group by itself, so steps that are there together only share them and all end late; one after the other,
@@ -87,11 +90,11 @@ class SmGroups {
   // lifetime of the lease.
   class Lease {
    public:
-    Lease(const rmm::cuda_stream_view& stream, size_t n) : caller_(stream) {
+    Lease(const rmm::cuda_stream_view& stream, size_t n, bool build = false) : caller_(stream) {
       auto& groups = Get();
       if (!groups.enabled()) return;
       stream.synchronize();
-      groups.Place(n, *this);
+      groups.Place(groups.builds_with_small_ && build ? 0 : n, *this);
     }
     ~Lease() {
       if (group_ == kNone) return;
@@ -146,6 +149,8 @@ class SmGroups {
   SmGroups() {
     const char* v = std::getenv("RERT_SM_GROUPS");
     small_sms_ = v != nullptr ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 0;
+    const char* b = std::getenv("RERT_SM_BUILDS_WITH_SMALL");
+    builds_with_small_ = b != nullptr && std::atoi(b) > 0;
     const char* k = std::getenv("RERT_SM_LARGE_STEPS");
     large_limit_ = k != nullptr ? std::max(0, std::atoi(k)) : 0;
   }
@@ -246,6 +251,7 @@ class SmGroups {
   uint32_t sms_[2] = {};
   int large_steps_ = 0;                        // steps of more than kSmallStepMax that are on the large group
   int large_limit_ = 0;                        // RERT_SM_LARGE_STEPS; 0: no limit
+  bool builds_with_small_ = false;             // RERT_SM_BUILDS_WITH_SMALL
   int large_running_ = 0;                      // of large_steps_, those that have had their turn
   std::set<std::pair<size_t, uint64_t>> waiting_;  // (size, arrival) of those that wait for it
   uint64_t arrivals_ = 0;
