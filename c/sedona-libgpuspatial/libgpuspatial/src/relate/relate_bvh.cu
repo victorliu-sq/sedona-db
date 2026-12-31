@@ -268,7 +268,7 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
   if (rert_sm_target_ != nullptr) {
     static_assert(sizeof(OptixAabb) == 6 * sizeof(float), "min x, y, z, max x, y, z");
     rert::SmBuildBoxes(*rert_sm_target_, stream, reinterpret_cast<const float*>(aabbs.data()),
-                       num_aabbs);
+                       num_aabbs, true);  // rays walk it: boxes with an extent along z
     if (rert_sm_only_) return 1;
   }
   assert(rt_engine_ != nullptr);
@@ -416,7 +416,7 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
   if (rert_sm_target_ != nullptr) {
     static_assert(sizeof(OptixAabb) == 6 * sizeof(float), "min x, y, z, max x, y, z");
     rert::SmBuildBoxes(*rert_sm_target_, stream, reinterpret_cast<const float*>(aabbs.data()),
-                       num_aabbs);
+                       num_aabbs, true);  // rays walk it: boxes with an extent along z
     if (rert_sm_only_) return 1;
   }
   assert(rt_engine_ != nullptr);

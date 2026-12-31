@@ -39,6 +39,7 @@
 #include <cuBQL/bvh.h>
 #include <cuBQL/builder/cuda.h>
 
+#include <cmath>
 #include <type_traits>
 
 #include <thrust/for_each.h>
@@ -71,11 +72,32 @@ __host__ __device__ inline cuBQL::box3f SmBox(const BOX_T& b) {
 }  // namespace detail
 
 // See index/rert_sm_bvh.hpp.  Not inline: this header goes into one .cu file only.
-void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* boxes, size_t n) {
+void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* boxes, size_t n,
+                  bool thicken) {
   static_assert(sizeof(cuBQL::box3f) == 6 * sizeof(float), "a cuBQL box3f is six floats");
   index.Clear(stream);
   index.n_boxes = static_cast<uint32_t>(n);
   if (n < 2) return;  // nothing to walk, see index/rert_sm_query.cuh
+  rmm::device_uvector<cuBQL::box3f> thick(thicken ? n : 0, stream);
+  if (thicken) {
+    const auto* in = reinterpret_cast<const cuBQL::box3f*>(boxes);
+    thrust::transform(rmm::exec_policy_nosync(stream), in, in + n, thick.begin(),
+                      [] __device__(cuBQL::box3f b) -> cuBQL::box3f {
+                        for (int dim = 0; dim < 3; dim++) {
+                          if (b.lower[dim] != b.upper[dim]) continue;
+                          const float v = b.lower[dim];
+                          const float by = dim == 2 ? 0.25f : 1e-10f;
+                          float lo = v - by, hi = v + by;
+                          // too small for a float of this size: the next float on either side
+                          if (lo == v) lo = nextafterf(v, -INFINITY);
+                          if (hi == v) hi = nextafterf(v, INFINITY);
+                          b.lower[dim] = lo;
+                          b.upper[dim] = hi;
+                        }
+                        return b;
+                      });
+    boxes = reinterpret_cast<const float*>(thick.data());
+  }
   cuBQL::BuildConfig config(CoreDispatch::Get().leaf());
   if (CoreDispatch::Get().sah()) config.enableSAH();
   cuBQL::BinaryBVH<float, 3> bvh;
