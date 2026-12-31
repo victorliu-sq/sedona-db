@@ -34,8 +34,6 @@ struct SmIndex {
   rmm::device_buffer nodes{0, rmm::cuda_stream_default};
   rmm::device_uvector<uint32_t> prim_ids{0, rmm::cuda_stream_default};
   uint32_t n_nodes = 0;
-  // the children of a node: 2, cuBQL's BinaryBVH; 4, its WideBVH (RERT_SM_TRAVERSAL_BUILD=wide4)
-  int width = 2;
   // how many boxes it was built over; 0 and 1 have no nodes (see SmForEachLeaf)
   uint32_t n_boxes = 0;
   void Clear(rmm::cuda_stream_view stream) {

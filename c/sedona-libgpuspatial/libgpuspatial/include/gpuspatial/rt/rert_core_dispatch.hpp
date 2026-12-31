@@ -39,8 +39,6 @@
 // RERT_SM_TRAVERSAL_LEAF=<n> (default 0: cuBQL's own default, 1): the builder stops splitting at n boxes.
 // RERT_SM_TRAVERSAL_BUILD=sah: cuBQL's SAH builder instead of the spatial median one.
 //   =radix / =radix32: cuBQL's Morton code builder, with keys of 64 / 32 bits.
-//   =wide4: a tree with four children a node (cuBQL's WideBVH) instead of two, built with the spatial median
-//   builder and walked with cuBQL's traversals for wide trees.
 // RERT_SM_TRAVERSAL_BLOCK=<n> (default 0): how the refinement's kernel on the SMs is launched.  0: with
 //   thrust::for_each (blocks of 256 threads, two pairs a thread, one after the other).  n > 0: a kernel of our
 //   own with blocks of n threads and one pair a thread.
@@ -113,7 +111,6 @@ class CoreDispatch {
   unsigned block() const { return block_; }
   bool sah() const { return sah_; }
   int radix() const { return radix_; }  // 0: not the Morton code builder; else the bits of its keys
-  int width() const { return width_; }  // the children of a node: 2 (binary) or 4
 
   // One step of `rays` rays: where it runs, for the lifetime of the ticket.
   class Ticket {
@@ -200,7 +197,6 @@ class CoreDispatch {
     sah_ = b != nullptr && std::strcmp(b, "sah") == 0;
     if (b != nullptr && std::strcmp(b, "radix") == 0) radix_ = 64;
     if (b != nullptr && std::strcmp(b, "radix32") == 0) radix_ = 32;
-    if (b != nullptr && std::strcmp(b, "wide4") == 0) width_ = 4;
     stats_ = env("RERT_SM_TRAVERSAL_STATS", 0) != 0;
     const char* log = std::getenv("RERT_SM_TRAVERSAL_LOG");
     if (log != nullptr && log[0] != '\0') {
@@ -248,7 +244,6 @@ class CoreDispatch {
   bool sah_ = false, stats_ = false;
   unsigned block_ = 0;
   int radix_ = 0;
-  int width_ = 2;
   std::mutex mutex_;
   int rt_in_ = 0, sm_in_ = 0;
   std::atomic<unsigned long long> steps_[2][kWhyCount] = {};

@@ -105,24 +105,8 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
   }
   cuBQL::BuildConfig config(CoreDispatch::Get().leaf());
   if (CoreDispatch::Get().sah()) config.enableSAH();
-  const auto* cubql_boxes = reinterpret_cast<const cuBQL::box3f*>(boxes);
-  if (CoreDispatch::Get().width() == 4) {
-    cuBQL::WideBVH<float, 3, 4> wide;
-    cuBQL::gpuBuilder(wide, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
-    index.nodes.resize(sizeof(cuBQL::WideBVH<float, 3, 4>::node_t) * wide.numNodes, stream);
-    index.prim_ids.resize(wide.numPrims, stream);
-    cudaMemcpyAsync(index.nodes.data(), wide.nodes, index.nodes.size(), cudaMemcpyDeviceToDevice,
-                    stream.value());
-    cudaMemcpyAsync(index.prim_ids.data(), wide.primIDs, sizeof(uint32_t) * wide.numPrims,
-                    cudaMemcpyDeviceToDevice, stream.value());
-    index.n_nodes = wide.numNodes;
-    index.width = 4;
-    stream.synchronize();
-    cuBQL::cuda::free(wide, stream.value());
-    return;
-  }
-  index.width = 2;
   cuBQL::BinaryBVH<float, 3> bvh;
+  const auto* cubql_boxes = reinterpret_cast<const cuBQL::box3f*>(boxes);
   const int radix = CoreDispatch::Get().radix();
   if (radix == 64) {
     cuBQL::cuda::radixBuilder<uint64_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
