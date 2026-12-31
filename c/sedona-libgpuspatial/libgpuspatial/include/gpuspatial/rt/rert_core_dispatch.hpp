@@ -41,10 +41,10 @@
 //   =radix / =radix32: cuBQL's Morton code builder, with keys of 64 / 32 bits.
 // RERT_SM_BUILD_IN_PLACE=1, RERT_SM_BUILD_SMALL_NODES=<n>, RERT_SM_BUILD_CENTERS=1: three ways to build the
 //   same spatial median tree with less work, each off unless set; see index/rert_sm_build.cuh.
-// RERT_SM_BUILD_MORTON_FROM=<n> (default 0: off): a tree over at least n boxes is built by cuBQL's Morton code
-//   builder with keys of 64 bits, a smaller one as otherwise.  Alone on an L4 the Morton builder takes 0.30 ms
-//   over 331 boxes (spatial median 0.09), 0.74 over 100,000 (0.68), 1.00 over 300,000 (1.63) and 7.8 over
-//   1,925,000 (20.3).
+// RERT_SM_BUILD_MORTON_FROM=<n> (default 200000; 0: never): a tree over at least n boxes is built by cuBQL's
+//   Morton code builder with keys of 64 bits, a smaller one by the spatial median builder.  Alone on an L4 the
+//   Morton builder takes 0.30 ms over 331 boxes (spatial median 0.09), 0.74 over 100,000 (0.68), 1.00 over
+//   300,000 (1.63) and 7.8 over 1,925,000 (20.3; OptiX 7.3), and the refinement's rays walk its tree as fast.
 // RERT_SM_TRAVERSAL_BLOCK=<n> (default 128): how the refinement's kernel on the SMs is launched.  n > 0: a
 //   kernel of our own with blocks of n threads and one pair a thread (128 is what the kernels of RT-Benchmarks
 //   use).  0: with thrust::for_each (blocks of 256 threads, two pairs a thread, one after the other).
@@ -212,7 +212,7 @@ class CoreDispatch {
     build_in_place_ = env("RERT_SM_BUILD_IN_PLACE", 0) != 0;
     build_small_nodes_ = static_cast<unsigned>(env("RERT_SM_BUILD_SMALL_NODES", 0));
     build_centers_ = env("RERT_SM_BUILD_CENTERS", 0) != 0;
-    build_morton_from_ = static_cast<size_t>(env("RERT_SM_BUILD_MORTON_FROM", 0));
+    build_morton_from_ = static_cast<size_t>(env("RERT_SM_BUILD_MORTON_FROM", 200000));
     const char* log = std::getenv("RERT_SM_TRAVERSAL_LOG");
     if (log != nullptr && log[0] != '\0') {
       log_ = std::fopen(log, "w");
@@ -261,7 +261,7 @@ class CoreDispatch {
   int radix_ = 0;
   bool build_in_place_ = false, build_centers_ = false;
   unsigned build_small_nodes_ = 0;
-  size_t build_morton_from_ = 0;
+  size_t build_morton_from_ = 200000;
   std::mutex mutex_;
   int rt_in_ = 0, sm_in_ = 0;
   std::atomic<unsigned long long> steps_[2][kWhyCount] = {};
