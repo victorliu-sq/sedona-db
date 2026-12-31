@@ -97,6 +97,27 @@ class RertSmRefineScope {
   std::optional<rert::CoreDispatch::Phase> walk_;
 };
 
+// RERT_SM_TRAVERSAL_BLOCK: f(i) for every i < n.  With a block size, one thread per i in blocks of that many
+// threads; without, thrust::for_each as before.
+template <typename F>
+__global__ void RertSmForEachKernel(uint32_t n, F f) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) f(i);
+}
+
+template <typename F>
+void RertSmForEach(const rmm::cuda_stream_view& stream, uint32_t n, F f) {
+  const unsigned block = rert::CoreDispatch::Get().block();
+  if (block == 0) {
+    thrust::for_each(rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
+                     thrust::make_counting_iterator<uint32_t>(n), f);
+    return;
+  }
+  if (n == 0) return;
+  RertSmForEachKernel<<<(n + block - 1) / block, block, 0, stream.value()>>>(n, f);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 // The point-in-polygon ray of the shaders, from (x, y) on plane z along +x for tmax, as the box it sweeps.  The
 // far end is rounded up, so the box holds the whole ray.
 __device__ __forceinline__ cuBQL::box3f RertSmRayBox(float x, float y, float z, float tmax) {
@@ -112,9 +133,8 @@ template <typename POINT_T, typename INDEX_T>
 void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& index,
                   const LaunchParamsPolygonPointQuery<POINT_T, INDEX_T>& params) {
   const auto view = rert::SmViewOf(index);
-  thrust::for_each(
-      rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
-      thrust::make_counting_iterator<uint32_t>(static_cast<uint32_t>(params.query_size)),
+  RertSmForEach(
+      stream, static_cast<uint32_t>(params.query_size),
       [=] __device__(uint32_t i) {
         const auto& polygons = params.polygons;
         auto point_idx = params.query_point_ids[i];
@@ -210,9 +230,8 @@ template <typename POINT_T, typename INDEX_T>
 void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& index,
                   const LaunchParamsPointMultiPolygonQuery<POINT_T, INDEX_T>& params) {
   const auto view = rert::SmViewOf(index);
-  thrust::for_each(
-      rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
-      thrust::make_counting_iterator<uint32_t>(static_cast<uint32_t>(params.query_size)),
+  RertSmForEach(
+      stream, static_cast<uint32_t>(params.query_size),
       [=] __device__(uint32_t i) {
         const auto& multi_polygons = params.multi_polygons;
         auto point_idx = params.query_point_ids[i];
@@ -324,10 +343,8 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   static_assert(std::is_same_v<POINT_T, ShaderPointType>, "the shaders' point type");
   using point_t = POINT_T;
   const auto view = rert::SmViewOf(index);
-  thrust::for_each(
-      rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
-      thrust::make_counting_iterator<uint32_t>(
-          static_cast<uint32_t>(params.query_size * num_threads)),
+  RertSmForEach(
+      stream, static_cast<uint32_t>(params.query_size * num_threads),
       [=] __device__(uint32_t launch_idx) {
         uint32_t pair_idx = launch_idx / num_threads;
         uint32_t thread_idx = launch_idx % num_threads;
@@ -460,10 +477,8 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   static_assert(std::is_same_v<POINT_T, ShaderPointType>, "the shaders' point type");
   using point_t = POINT_T;
   const auto view = rert::SmViewOf(index);
-  thrust::for_each(
-      rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
-      thrust::make_counting_iterator<uint32_t>(
-          static_cast<uint32_t>(params.query_size * num_threads)),
+  RertSmForEach(
+      stream, static_cast<uint32_t>(params.query_size * num_threads),
       [=] __device__(uint32_t launch_idx) {
         uint32_t pair_idx = launch_idx / num_threads;
         uint32_t thread_idx = launch_idx % num_threads;

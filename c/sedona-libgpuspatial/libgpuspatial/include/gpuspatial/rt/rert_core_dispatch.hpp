@@ -38,6 +38,9 @@
 //
 // RERT_SM_TRAVERSAL_LEAF=<n> (default 0: cuBQL's own default, 1): the builder stops splitting at n boxes.
 // RERT_SM_TRAVERSAL_BUILD=sah: cuBQL's SAH builder instead of the spatial median one.
+// RERT_SM_TRAVERSAL_BLOCK=<n> (default 0): how the refinement's kernel on the SMs is launched.  0: with
+//   thrust::for_each (blocks of 256 threads, two pairs a thread, one after the other).  n > 0: a kernel of our
+//   own with blocks of n threads and one pair a thread.
 // RERT_SM_TRAVERSAL_STATS=1: at exit, per step, how many went where and why.
 // RERT_SM_TRAVERSAL_LOG=<file>: one line per step when it ends:
 //   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms
@@ -104,6 +107,7 @@ class CoreDispatch {
   // true when RERT_SM_TRAVERSAL_LOG is written: callers then wait for the device where a Phase ends
   bool logged() const { return log_ != nullptr; }
   int leaf() const { return leaf_; }
+  unsigned block() const { return block_; }
   bool sah() const { return sah_; }
 
   // One step of `rays` rays: where it runs, for the lifetime of the ticket.
@@ -186,6 +190,7 @@ class CoreDispatch {
     rt_slots_ = static_cast<int>(env("RERT_SM_TRAVERSAL_RT_SLOTS", 1));
     sm_slots_ = static_cast<int>(env("RERT_SM_TRAVERSAL_SM_SLOTS", 1));
     leaf_ = static_cast<int>(env("RERT_SM_TRAVERSAL_LEAF", 0));
+    block_ = static_cast<unsigned>(env("RERT_SM_TRAVERSAL_BLOCK", 0));
     const char* b = std::getenv("RERT_SM_TRAVERSAL_BUILD");
     sah_ = b != nullptr && std::strcmp(b, "sah") == 0;
     stats_ = env("RERT_SM_TRAVERSAL_STATS", 0) != 0;
@@ -233,6 +238,7 @@ class CoreDispatch {
   size_t min_rays_ = 100000;
   int rt_slots_ = 1, sm_slots_ = 1, leaf_ = 0;
   bool sah_ = false, stats_ = false;
+  unsigned block_ = 0;
   std::mutex mutex_;
   int rt_in_ = 0, sm_in_ = 0;
   std::atomic<unsigned long long> steps_[2][kWhyCount] = {};
