@@ -461,6 +461,12 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
     if (rert_points != nullptr) {  // ReRT-Mux
       d_points = std::move(*rert_points);
     }
+  } else if (ctx.rert_sm && indexing_points_) {
+    // ReRT-Mux: RERT_SM_TRAVERSAL, the indexed points are cast at the probe boxes: a BVH for the SMs over them
+    if (rert::CoreDispatch::Get().logged()) stream.sync();
+    rert::CoreDispatch::Phase rert_phase("filter_build", n_rects, true);
+    ctx.rert_probe_sm = std::make_shared<rert::SmIndex>();
+    rert::SmBuild(*ctx.rert_probe_sm, stream, ArrayView<box_t>(d_rects));
   } else if (!ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL, the SMs need no BVH over the probe boxes
     // Build a BVH over the MBRs of the stream geometries
     rmm::device_uvector<OptixAabb> aabbs(n_rects, stream);
@@ -627,10 +633,9 @@ template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildPoint(SpatialIndexContext& ctx,
                                                        ArrayView<box_t> rects,
                                                        bool counting) const {
-  if (ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL, the indexed points a probe box covers
-    rert::SmPointGroupsBoxQuery(
-        *rert_sm_, ctx.stream, ArrayView<box_t>(rects_), ArrayView<point_t>(points_),
-        ArrayView<index_t>(point_ranges_), ArrayView<index_t>(reordered_point_indices_), rects,
+  if (ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL, the probe boxes that cover an indexed point
+    rert::SmPointQuery(
+        *ctx.rert_probe_sm, ctx.stream, rects, ArrayView<point_t>(points_),
         counting ? ctx.counter->data() : nullptr,
         counting ? QueueView<index_t>() : ctx.build_indices.DeviceObject(),
         counting ? ArrayView<index_t>()

@@ -59,6 +59,8 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
     Queue<index_t> build_indices;
     rmm::device_uvector<index_t> probe_indices{0, rmm::cuda_stream_default};
     bool rert_sm = false;  // ReRT-Mux: RERT_SM_TRAVERSAL, this probe's filter runs on the SMs
+    // ReRT-Mux: RERT_SM_TRAVERSAL, an index over points probed with boxes: the BVH over the probe boxes
+    std::shared_ptr<rert::SmIndex> rert_probe_sm;
 #ifdef GPUSPATIAL_PROFILING
     // counters
     double alloc_ms = 0.0;
