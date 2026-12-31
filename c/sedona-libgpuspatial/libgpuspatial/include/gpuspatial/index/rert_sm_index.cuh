@@ -86,8 +86,9 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
   rmm::device_uvector<cuBQL::box3f> thick(thicken ? n : 0, stream);
   if (thicken) {
     const auto* in = reinterpret_cast<const cuBQL::box3f*>(boxes);
+    const float gap = CoreDispatch::Get().plane_gap();  // RERT_SM_TRAVERSAL_PLANE_GAP
     thrust::transform(rmm::exec_policy_nosync(stream), in, in + n, thick.begin(),
-                      [] __device__(cuBQL::box3f b) -> cuBQL::box3f {
+                      [gap] __device__(cuBQL::box3f b) -> cuBQL::box3f {
                         for (int dim = 0; dim < 3; dim++) {
                           if (b.lower[dim] != b.upper[dim]) continue;
                           const float v = b.lower[dim];
@@ -99,6 +100,8 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
                           b.lower[dim] = lo;
                           b.upper[dim] = hi;
                         }
+                        b.lower[2] *= gap;
+                        b.upper[2] *= gap;
                         return b;
                       });
     boxes = reinterpret_cast<const float*>(thick.data());
