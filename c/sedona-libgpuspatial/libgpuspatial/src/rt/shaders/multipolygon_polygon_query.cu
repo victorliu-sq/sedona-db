@@ -38,7 +38,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
   using namespace gpuspatial;
   using point_t = gpuspatial::ShaderPointType;
 
-  uint32_t pair_idx = optixGetLaunchIndex().x;
+  uint32_t pair_idx = RERT_LAUNCH_X(params);  // ReRT-Mux: RERT_LAUNCH_SCHEDULER
   uint32_t thread_idx = optixGetLaunchIndex().y;
   uint32_t num_threads = optixGetLaunchDimensions().y;
 

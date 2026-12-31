@@ -98,7 +98,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
   using point_t = gpuspatial::ShaderPointType;
   const auto& multi_polygons = params.multi_polygons;
 
-  for (uint32_t i = optixGetLaunchIndex().x; i < params.query_size;
+  for (uint32_t i = RERT_LAUNCH_X(params); i < RERT_LAUNCH_END(params, params.query_size);  // ReRT-Mux: RERT_LAUNCH_SCHEDULER
        i += optixGetLaunchDimensions().x) {
     auto point_idx = params.query_point_ids[i];
     auto multi_polygon_idx = params.query_multi_polygon_ids[i];

@@ -38,7 +38,7 @@ __device__ __forceinline__ void RertSplitRefineIntersection(const PARAMS_T& para
 template <typename PARAMS_T>
 __device__ __forceinline__ void RertSplitRefineRaygen(const PARAMS_T& params) {
   const auto& multi_polygons = params.multi_polygons;
-  for (uint32_t i = optixGetLaunchIndex().x; i < params.query_size;
+  for (uint32_t i = RERT_LAUNCH_X(params); i < RERT_LAUNCH_END(params, params.query_size);  // ReRT-Mux: RERT_LAUNCH_SCHEDULER
        i += optixGetLaunchDimensions().x) {
     const auto& p = params.points[params.query_point_ids[i]];
     auto multi_polygon_idx = params.query_multi_polygon_ids[i];

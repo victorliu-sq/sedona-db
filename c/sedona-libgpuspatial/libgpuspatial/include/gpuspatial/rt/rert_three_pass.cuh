@@ -32,6 +32,10 @@ struct RertThreePassHeader {
   // every polygon (min x, min y, max x, max y), indexed as the polygons' z-planes are
   unsigned long long rays = 0;
   const double* part_boxes = nullptr;
+  // RERT_LAUNCH_SCHEDULER (rert_launch_scheduler.hpp): this launch is one piece of a larger one and covers its
+  // elements [piece_first, piece_end).  Both 0: the launch is whole
+  unsigned int piece_first = 0;
+  unsigned int piece_end = 0;
 };
 
 }  // namespace detail
@@ -45,6 +49,12 @@ struct RertThreePassHeader {
 // the structure a trace call goes against: the probe in pass 2, the launch's own otherwise
 #define RERT_TRACE_HANDLE(params) \
   ((params).rert.pass == 2 ? (params).rert.probe_handle : (params).handle)
+
+// RERT_LAUNCH_SCHEDULER: the element of the whole launch that this launch index stands for, and where the
+// elements of this launch end (n: the number of elements of the whole launch)
+#define RERT_LAUNCH_X(params) ((params).rert.piece_first + optixGetLaunchIndex().x)
+#define RERT_LAUNCH_END(params, n) \
+  ((params).rert.piece_end != 0 ? static_cast<size_t>((params).rert.piece_end) : static_cast<size_t>(n))
 
 #ifdef __CUDACC__
 #define RERT_STAT(params, k, n)                                                  \

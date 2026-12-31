@@ -50,7 +50,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
   float tmin = 0;
   float tmax = FLT_MIN;
 
-  for (uint32_t i = optixGetLaunchIndex().x; i < params.points.size();
+  for (uint32_t i = RERT_LAUNCH_X(params); i < RERT_LAUNCH_END(params, params.points.size());  // ReRT-Mux: RERT_LAUNCH_SCHEDULER
        i += optixGetLaunchDimensions().x) {
     const auto& p = params.points[i];
     if (p.empty()) {

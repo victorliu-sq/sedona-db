@@ -62,7 +62,7 @@ extern "C" __global__ void __raygen__gpuspatial() {
   using point_t = gpuspatial::ShaderPointType;
   constexpr int n_dim = point_t::n_dim;
 
-  for (uint32_t i = optixGetLaunchIndex().x; i < params.rects2.size();
+  for (uint32_t i = RERT_LAUNCH_X(params); i < RERT_LAUNCH_END(params, params.rects2.size());  // ReRT-Mux: RERT_LAUNCH_SCHEDULER
        i += optixGetLaunchDimensions().x) {
     const auto& rect2 = params.rects2[i];
 
