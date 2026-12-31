@@ -30,7 +30,9 @@
 // thread per indexed point; one thread per probe box would have to go through all the points a large box covers).
 // The nodes are in RMM buffers of the index, so they live and are freed like its other device data.
 // The builder is cuBQL's sizeAdaptiveBuilder (the revision cmake/thirdparty/get_cubql.cmake names): its Morton
-// code builder for 200,000 boxes or more, its spatial median builder for fewer.
+// code builder for 200,000 boxes or more, its spatial median builder for fewer.  The builder's temporary memory
+// comes from the library's memory resource like every other device buffer here (detail::SmBuilderMemory), not
+// from cuBQL's default, which takes it from the device beside the library's pool and keeps it.
 // Include from one .cu file only, after defining CUBQL_GPU_BUILDER_IMPLEMENTATION.
 #include "gpuspatial/index/rert_sm_bvh.hpp"
 #include "gpuspatial/index/rert_sm_query.cuh"
@@ -48,7 +50,10 @@
 #include <cuBQL/builder/cuda.h>
 
 #include <cmath>
+#include <memory>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
 
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -77,6 +82,38 @@ __host__ __device__ inline cuBQL::box3f SmBox(const BOX_T& b) {
   }
   return r;
 }
+
+// The memory cuBQL's builder asks for while it builds, as RMM device buffers on the build's stream: from the
+// library's memory resource (its pool), and back to it when the builder frees it.  cuBQL's default resource is
+// cudaMallocAsync with a pool of CUDA's own that never gives memory back to the device, so with several queries
+// building at once the two pools together ask for more than the device has.
+struct SmBuilderMemory final : cuBQL::GpuMemoryResource {
+  void malloc(void** ptr, size_t size, cudaStream_t s) override {
+    auto buffer = std::make_unique<rmm::device_buffer>(size, rmm::cuda_stream_view(s));
+    *ptr = buffer->data();
+    if (*ptr == nullptr) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    buffers_[*ptr] = std::move(buffer);
+  }
+  void free(void* ptr, cudaStream_t) override {
+    std::unique_ptr<rmm::device_buffer> buffer;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = buffers_.find(ptr);
+      if (it == buffers_.end()) return;
+      buffer = std::move(it->second);
+      buffers_.erase(it);
+    }
+  }
+  static SmBuilderMemory& Get() {
+    static SmBuilderMemory memory;
+    return memory;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::unordered_map<void*, std::unique_ptr<rmm::device_buffer>> buffers_;
+};
 }  // namespace detail
 
 // See index/rert_sm_bvh.hpp.  Not inline: this header goes into one .cu file only.
@@ -121,7 +158,7 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
     return index.prim_ids.data();
   };
   cuBQL::cuda::sizeAdaptiveBuilder(bvh, reinterpret_cast<const cuBQL::box3f*>(boxes), static_cast<uint32_t>(n),
-                                   cuBQL::BuildConfig(), stream.value(), cuBQL::defaultGpuMemResource(),
+                                   cuBQL::BuildConfig(), stream.value(), detail::SmBuilderMemory::Get(),
                                    storage);
   index.n_nodes = bvh.numNodes;
   stream.synchronize();
