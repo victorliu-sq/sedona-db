@@ -279,7 +279,10 @@ template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::Clear() {
   GPUSPATIAL_LOG_INFO("RTSpatialIndex %p (Free %zu MB), Clear", this,
                       rmm::available_device_memory().first / 1024 / 1024);
-  auto stream = rmm::cuda_stream_default;
+  // ReRT-Mux: a stream of the index's or refiner's own, not CUDA's default stream.  Work on the default stream
+  // waits for the work of every other stream of the process, and theirs waits for it: with several queries in
+  // the process each such call stopped all of them.
+  auto stream = rert_stream();
 #ifdef GPUSPATIAL_PROFILING
   push_build_ms_ = 0.0;
   finish_building_ms_ = 0.0;
@@ -304,7 +307,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::PushBuild(const box_t* rects, uint32_t n_r
   Instrument::Range rert_range("rert:build_index");
   RertMemoryLedgerScope rert_ledger("index.push_build", n_rects);  // ReRT-Mux: a = build boxes
   rert::CoreDispatch::Section rert_section("index.push_build", rert_join_, n_rects);  // ReRT-Mux
-  auto stream = rmm::cuda_stream_default;
+  auto stream = rert_stream();  // ReRT-Mux: not the default stream, see Clear
   auto prev_size = rects_.size();
 
 #ifdef GPUSPATIAL_PROFILING
@@ -313,6 +316,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::PushBuild(const box_t* rects, uint32_t n_r
   rects_.resize(rects_.size() + n_rects, stream);
   CUDA_CHECK(cudaMemcpyAsync(rects_.data() + prev_size, rects, sizeof(box_t) * n_rects,
                              cudaMemcpyHostToDevice, stream.get()));
+  stream.synchronize();  // ReRT-Mux: the next call may be on another stream
 #ifdef GPUSPATIAL_PROFILING
   stream.sync();
   push_build_ms_ += sw.stop();
@@ -326,7 +330,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
   Instrument::Range rert_range("rert:build_index");
   RertMemoryLedgerScope rert_ledger("index.finish_building");  // ReRT-Mux
   rert::CoreDispatch::Section rert_section("index.finish_building", rert_join_);  // ReRT-Mux
-  auto stream = rmm::cuda_stream_default;
+  auto stream = rert_stream();  // ReRT-Mux: not the default stream, see Clear
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
 #endif

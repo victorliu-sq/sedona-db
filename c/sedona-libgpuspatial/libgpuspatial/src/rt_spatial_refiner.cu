@@ -100,7 +100,10 @@ RTSpatialRefiner::RTSpatialRefiner(const RTSpatialRefinerConfig& config)
 }
 
 void RTSpatialRefiner::Clear() {
-  auto stream = rmm::cuda_stream_default;
+  // ReRT-Mux: a stream of the index's or refiner's own, not CUDA's default stream.  Work on the default stream
+  // waits for the work of every other stream of the process, and theirs waits for it: with several queries in
+  // the process each such call stopped all of them.
+  auto stream = rert_stream();
 #ifdef GPUSPATIAL_PROFILING
   push_build_ms_ = 0.0;
   finish_building_ms_ = 0.0;
@@ -108,6 +111,7 @@ void RTSpatialRefiner::Clear() {
   wkb_loader_->Clear(stream);
   build_geometries_.Clear(stream);
   if (rert_refine_bvh_) rert_refine_bvh_->Reset();  // ReRT-Mux
+  stream.synchronize();  // ReRT-Mux: the next call may be on another stream
 }
 
 void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
@@ -116,11 +120,12 @@ void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
   Instrument::Range rert_range("rert:wkb_to_gpu");
   RertMemoryLedgerScope rert_ledger("refiner.push_build", build_array->length);  // ReRT-Mux: a = build geometries
   rert::CoreDispatch::Section rert_section("refiner.push_build", rert_join_, build_array->length);  // ReRT-Mux
-  auto stream = rmm::cuda_stream_default;
+  auto stream = rert_stream();  // ReRT-Mux: not the default stream, see Clear
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
 #endif
   wkb_loader_->Parse(stream, build_array, 0, build_array->length);
+  stream.synchronize();  // ReRT-Mux: the next call may be on another stream
 #ifdef GPUSPATIAL_PROFILING
   stream.sync();
   push_build_ms_ += sw.stop();
@@ -133,7 +138,7 @@ void RTSpatialRefiner::FinishBuilding() {
   Instrument::Range rert_range("rert:wkb_to_gpu");
   RertMemoryLedgerScope rert_ledger("refiner.finish_building");  // ReRT-Mux
   rert::CoreDispatch::Section rert_section("refiner.finish_building", rert_join_);  // ReRT-Mux
-  auto stream = rmm::cuda_stream_default;
+  auto stream = rert_stream();  // ReRT-Mux: not the default stream, see Clear
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
 #endif
