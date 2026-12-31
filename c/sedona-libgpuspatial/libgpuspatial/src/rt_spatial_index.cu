@@ -434,6 +434,10 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
 #endif
   SpatialIndexContext ctx;
   auto stream = rert_stream();
+  // Bug fix (upstream-bugfix-probe-on-default-stream): the context's stream was never set, so the launch, its
+  // parameters, the result queue and the point refinement of every probe were issued on CUDA's default stream,
+  // which waits for every other stream of the process and makes them wait.
+  ctx.stream = stream;
   // ReRT-Mux: query points already on the device (RertProbePointWkb): no rectangles
   auto* rert_points = static_cast<rmm::device_uvector<point_t>*>(rert_probe_points);
   rmm::device_uvector<box_t> d_rects(rert_points != nullptr ? 0 : n_rects, stream);
