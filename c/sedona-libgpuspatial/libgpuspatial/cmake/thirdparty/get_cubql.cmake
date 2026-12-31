@@ -21,13 +21,14 @@
 # SSH): the revision RT-Benchmarks uses (2ab3ac4) merged with NVIDIA/cuBQL main of 2026-12-15 (02890f8), plus
 # one commit that makes the two BinaryBVH fixed ray traversals replace a zero direction component by 1e-20, as
 # the WideBVH ones already do: without it a ray whose origin lies on a box's boundary along an axis it does not
-# move on computes 0 * inf = NaN in the slab test and misses the box.  Before, that fix was the patch
-# patches/rert-cubql-binary-ray-zero-direction.patch on top of 2ab3ac4.
+# move on computes 0 * inf = NaN in the slab test and misses the box (before, that fix was the patch below), and
+# one that gives every call of the Morton code builder its own host copy of the build state.
+# The patch: patches/rert-cubql-binary-ray-zero-direction.patch on top of 2ab3ac4.
 include(FetchContent)
 # Headers only: SOURCE_SUBDIR names a directory without a CMakeLists.txt, so cuBQL's own targets are not added.
 FetchContent_Declare(cubql
                      GIT_REPOSITORY git@github.com:victorliu-sq/cuBQL.git
-                     GIT_TAG 255a582c963828c4f410fefe587b5e4a62de356d
+                     GIT_TAG d3b670caef748c539178ac970754b628f08c605b
                      SOURCE_SUBDIR rert-headers-only)
 FetchContent_MakeAvailable(cubql)
 set(RERT_CUBQL_INCLUDE_DIR ${cubql_SOURCE_DIR})
