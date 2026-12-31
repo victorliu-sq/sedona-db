@@ -100,8 +100,8 @@ class RertSmRefineScope {
   std::optional<rert::CoreDispatch::Phase> walk_;
 };
 
-// RERT_SM_TRAVERSAL_BLOCK: f(i) for every i < n.  With a block size, one thread per i in blocks of that many
-// threads; without, thrust::for_each as before.
+// RERT_SM_TRAVERSAL_BLOCK: f(i) for every i < n.  With a block size (128 unless set), one thread per i in
+// blocks of that many threads; with 0, thrust::for_each.
 template <typename F>
 __global__ void RertSmForEachKernel(uint32_t n, F f) {
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
