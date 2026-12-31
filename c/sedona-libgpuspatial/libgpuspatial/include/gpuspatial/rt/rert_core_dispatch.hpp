@@ -38,7 +38,7 @@
 //
 // RERT_SM_TRAVERSAL_STATS=1: at exit, per step, how many went where and why.
 // RERT_SM_TRAVERSAL_LOG=<file>: one line per step when it ends:
-//   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms,join,thread
+//   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms,join,thread,alloc_ms
 // start_ms from the first step of the process, rt_busy / sm_busy the counted steps on the RT cores / on the SMs
 // at the moment this one was placed (not counting itself), unix_ms the start as wall-clock time.
 // The log is also written with RERT_SM_TRAVERSAL off, and it has one more line (why = phase) for every part of
@@ -87,7 +87,7 @@ class CoreDispatch {
   // device before and at the end of the part (logged()).  Without the log it does nothing.
   class Phase {
    public:
-    Phase(const char* step, size_t n, bool sm) : step_(step), n_(n), sm_(sm) {
+    Phase(const char* step, size_t n, bool sm) : step_(step), n_(n), sm_(sm), alloc0_(ThreadAllocNanos()) {
       StepPlace() = nullptr;
       if (Get().log_ != nullptr) start_ = std::chrono::steady_clock::now();
     }
@@ -98,7 +98,8 @@ class CoreDispatch {
     void End() {
       if (step_ != nullptr && Get().log_ != nullptr) {
         const char* place = StepPlace();
-        Get().LogLine(start_, step_, n_, !sm_ ? "rt" : place != nullptr ? place : "sm", "phase", 0, 0);
+        Get().LogLine(start_, step_, n_, !sm_ ? "rt" : place != nullptr ? place : "sm", "phase", 0, 0,
+                      alloc0_);
       }
       step_ = nullptr;
     }
@@ -107,18 +108,35 @@ class CoreDispatch {
     const char* step_;
     size_t n_;
     bool sm_;
+    uint64_t alloc0_;
     std::chrono::steady_clock::time_point start_;
+  };
+  // RERT_SM_TRAVERSAL_LOG: the time the calling thread has spent inside the library's device memory resource
+  // (allocations and returns: the pool's lock, and what the pool waits for when it takes a block that another
+  // stream returned).  A line's alloc_ms is how much of its held_ms that was.  Counted by AllocTimer
+  // (memory_manager.cc), only for the library's single pool or arena.
+  static uint64_t& ThreadAllocNanos() {
+    static thread_local uint64_t nanos = 0;
+    return nanos;
+  }
+  struct AllocTimer {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~AllocTimer() {
+      ThreadAllocNanos() +=
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    }
   };
   // RERT_SM_TRAVERSAL_LOG: a call of a join into the library, or a part of one; a line when it ends, and the
   // lines of the calling thread in between carry the join.  n: what the call was given (boxes, geometries, pairs).
   class Section {
    public:
-    Section(const char* what, uint64_t join, size_t n = 0) : what_(what), n_(n), outer_(ThreadJoin()) {
+    Section(const char* what, uint64_t join, size_t n = 0)
+        : what_(what), n_(n), outer_(ThreadJoin()), alloc0_(ThreadAllocNanos()) {
       ThreadJoin() = join;
       if (Get().log_ != nullptr) start_ = std::chrono::steady_clock::now();
     }
     ~Section() {
-      if (Get().log_ != nullptr) Get().LogLine(start_, what_, n_, "lib", "section", 0, 0);
+      if (Get().log_ != nullptr) Get().LogLine(start_, what_, n_, "lib", "section", 0, 0, alloc0_);
       ThreadJoin() = outer_;
     }
     Section(const Section&) = delete;
@@ -128,6 +146,7 @@ class CoreDispatch {
     const char* what_;
     size_t n_;
     uint64_t outer_;
+    uint64_t alloc0_;
     std::chrono::steady_clock::time_point start_;
   };
   // The join the calling thread is working for (0: none), for the log.
@@ -149,7 +168,7 @@ class CoreDispatch {
   // for its turn on the large group, from `start` to now; n its boxes or rays, ahead: the large steps then on
   // the group.  The wait is also inside the step's own line.
   void LogWait(std::chrono::steady_clock::time_point start, size_t n, int ahead) {
-    if (log_ != nullptr) LogLine(start, "large_wait", n, "sm_large", "wait", 0, ahead);
+    if (log_ != nullptr) LogLine(start, "large_wait", n, "sm_large", "wait", 0, ahead, ThreadAllocNanos());
   }
   // RERT_SM_GROUPS (rt/rert_sm_groups.hpp): the group the calling thread's last step on the SMs was given, for
   // the `where` of the step's log line.  A Phase clears it when it begins and reads it when it ends.
@@ -249,7 +268,7 @@ class CoreDispatch {
     if (log != nullptr && log[0] != '\0') {
       log_ = std::fopen(log, "w");
       if (log_ != nullptr) {
-        std::fprintf(log_, "start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms,join,thread\n");
+        std::fprintf(log_, "start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms,join,thread,alloc_ms\n");
       }
       epoch_ = std::chrono::steady_clock::now();
       epoch_unix_ms_ = std::chrono::duration<double, std::milli>(
@@ -272,19 +291,19 @@ class CoreDispatch {
   }
   void Log(const Ticket& t) {
     LogLine(t.start_, t.stage_ == kFilter ? "filter" : "refine", t.rays_, t.sm_ ? "sm" : "rt", WhyName(t.why_),
-            t.rt_busy_, t.sm_busy_);
+            t.rt_busy_, t.sm_busy_, ThreadAllocNanos());
   }
   void LogLine(std::chrono::steady_clock::time_point start, const char* step, size_t rays, const char* where,
-               const char* why, int rt_busy, int sm_busy) {
+               const char* why, int rt_busy, int sm_busy, uint64_t alloc0) {
     auto now = std::chrono::steady_clock::now();
     const double start_ms = std::chrono::duration<double, std::milli>(start - epoch_).count();
     std::lock_guard<std::mutex> lock(log_mutex_);
     static std::atomic<unsigned> threads{0};
     static thread_local unsigned thread = ++threads;
-    std::fprintf(log_, "%.3f,%.3f,%s,%zu,%s,%s,%d,%d,%.3f,%llu,%u\n", start_ms,
+    std::fprintf(log_, "%.3f,%.3f,%s,%zu,%s,%s,%d,%d,%.3f,%llu,%u,%.3f\n", start_ms,
                  std::chrono::duration<double, std::milli>(now - start).count(), step, rays,
                  where, why, rt_busy, sm_busy, epoch_unix_ms_ + start_ms,
-                 static_cast<unsigned long long>(ThreadJoin()), thread);
+                 static_cast<unsigned long long>(ThreadJoin()), thread, (ThreadAllocNanos() - alloc0) / 1e6);
   }
 
   int mode_ = 0;  // 0 RT cores only, 1 SMs only, 2 mixed

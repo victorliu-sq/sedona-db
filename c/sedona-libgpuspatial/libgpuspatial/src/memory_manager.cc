@@ -19,6 +19,7 @@
 #include "gpuspatial/mem/rert_elastic_memory.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
+#include "gpuspatial/rt/rert_core_dispatch.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
 #include "rmm/aligned.hpp"
 #include "rmm/mr/callback_memory_resource.hpp"
@@ -64,6 +65,20 @@ rmm::mr::callback_memory_resource RertDispatch(RertSlots* slots) {
         const int slot = rert::CudaContexts::ThreadSlot();
         (*slots)[slot].deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
         rert::CudaContextStats::instance().Returned(slot, n);
+      }};
+}
+
+// ReRT-Mux: RERT_SM_TRAVERSAL_LOG, the single resource behind one that adds the time of every allocation and
+// return to the calling thread's count (the log's alloc_ms).  `slots` is never destroyed.
+rmm::mr::callback_memory_resource RertTimed(RertSlots* slots) {
+  return rmm::mr::callback_memory_resource{
+      [slots](std::size_t n, cuda::stream_ref stream, void*) {
+        rert::CoreDispatch::AllocTimer timer;
+        return (*slots)[0].allocate(stream, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      },
+      [slots](void* p, std::size_t n, cuda::stream_ref stream, void*) {
+        rert::CoreDispatch::AllocTimer timer;
+        (*slots)[0].deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
       }};
 }
 
@@ -202,7 +217,11 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
   // RERT_CUDA_CONTEXT_STATS with one context: the same resource as without it, behind the counting one
   auto rert_single = [this](cuda::mr::any_resource<cuda::mr::device_accessible> mr, size_t reserved) {
     if (!rert::CudaContextStats::instance().enabled()) {
-      tracker_.emplace(mr);
+      if (rert::CoreDispatch::Get().logged()) {  // RERT_SM_TRAVERSAL_LOG: the log's alloc_ms
+        tracker_.emplace(RertTimed(new RertSlots{mr}));
+      } else {
+        tracker_.emplace(mr);
+      }
       return;
     }
     rert::CudaContextStats::instance().Start({reserved});
