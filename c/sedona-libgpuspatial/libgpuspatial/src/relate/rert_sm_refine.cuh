@@ -112,7 +112,6 @@ template <typename POINT_T, typename INDEX_T>
 void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& index,
                   const LaunchParamsPolygonPointQuery<POINT_T, INDEX_T>& params) {
   const auto view = rert::SmViewOf(index);
-  const float rert_gap = rert::CoreDispatch::Get().plane_gap();  // RERT_SM_TRAVERSAL_PLANE_GAP
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
       thrust::make_counting_iterator<uint32_t>(static_cast<uint32_t>(params.query_size)),
@@ -142,7 +141,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
           // each polygon takes a z-plane
           const cuBQL::box3f ray =
               RertSmRayBox(static_cast<float>(p.x()), static_cast<float>(p.y()),
-                           rert_gap * static_cast<float>(polygon_idx), tmax);
+                           static_cast<float>(polygon_idx), tmax);
           auto locate_in_ring = [&](uint32_t ring_idx) -> PointLocation {
             RayCrossingCounter locator;
             locator.Init();
@@ -211,7 +210,6 @@ template <typename POINT_T, typename INDEX_T>
 void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& index,
                   const LaunchParamsPointMultiPolygonQuery<POINT_T, INDEX_T>& params) {
   const auto view = rert::SmViewOf(index);
-  const float rert_gap = rert::CoreDispatch::Get().plane_gap();  // RERT_SM_TRAVERSAL_PLANE_GAP
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
       thrust::make_counting_iterator<uint32_t>(static_cast<uint32_t>(params.query_size)),
@@ -249,8 +247,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
             // each polygon takes a z-plane
             const cuBQL::box3f ray = RertSmRayBox(
                 static_cast<float>(p.x()), static_cast<float>(p.y()),
-                rert_gap *
-                    static_cast<float>(params.uniq_part_begins[reordered_multi_polygon_idx] + part),
+                static_cast<float>(params.uniq_part_begins[reordered_multi_polygon_idx] + part),
                 tmax);
             auto locate_in_ring = [&](uint32_t ring_idx) -> PointLocation {
               RayCrossingCounter locator;
@@ -327,7 +324,6 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   static_assert(std::is_same_v<POINT_T, ShaderPointType>, "the shaders' point type");
   using point_t = POINT_T;
   const auto view = rert::SmViewOf(index);
-  const float rert_gap = rert::CoreDispatch::Get().plane_gap();  // RERT_SM_TRAVERSAL_PLANE_GAP
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
       thrust::make_counting_iterator<uint32_t>(
@@ -357,7 +353,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
         float bvh_max_x = next_float_from_double(bvh_mbr.get_max().x(), 1, 2);
         float bvh_min_y = next_float_from_double(bvh_mbr.get_min().y(), -1, 2);
         float bvh_max_y = next_float_from_double(bvh_mbr.get_max().y(), 1, 2);
-        const float plane = rert_gap * static_cast<float>(bvh_poly_idx);
+        const float plane = static_cast<float>(bvh_poly_idx);
 
         auto locate_point = [&](const point_t& p) -> PointLocation {
           float px_f = static_cast<float>(p.x());
@@ -464,7 +460,6 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   static_assert(std::is_same_v<POINT_T, ShaderPointType>, "the shaders' point type");
   using point_t = POINT_T;
   const auto view = rert::SmViewOf(index);
-  const float rert_gap = rert::CoreDispatch::Get().plane_gap();  // RERT_SM_TRAVERSAL_PLANE_GAP
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
       thrust::make_counting_iterator<uint32_t>(
@@ -523,7 +518,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
               continue;
             }
             const cuBQL::box3f ray =
-                RertSmRayBox(px_f, py_f, rert_gap * static_cast<float>(part_z_begin + part), tmax);
+                RertSmRayBox(px_f, py_f, static_cast<float>(part_z_begin + part), tmax);
 
             auto locate_in_ring = [&](uint32_t ring_idx) -> PointLocation {
               RayCrossingCounter locator;
@@ -609,7 +604,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
                   }
                   const cuBQL::ray_t<float> ray(
                       cuBQL::vec3f(static_cast<float>(v1.x()), static_cast<float>(v1.y()),
-                                   rert_gap * static_cast<float>(part_z_begin + part)),
+                                   static_cast<float>(part_z_begin + part)),
                       cuBQL::vec3f(dir.x, dir.y, dir.z), tmin, tmax);
                   auto prim = [&](uint32_t aabb_id) -> int {
                     if (params.aabb_multi_poly_ids[aabb_id] != bvh_mp_idx ||
