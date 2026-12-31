@@ -35,11 +35,19 @@ namespace rert {
 
 struct SmView {
   cuBQL::BinaryBVH<float, 3> bvh;
+  cuBQL::WideBVH<float, 3, 4> wide;  // the tree, when width == 4
+  int width;
   uint32_t n_boxes;
 };
 
 inline SmView SmViewOf(const SmIndex& index) {
   SmView view;
+  view.width = index.width;
+  view.wide.nodes =
+      static_cast<cuBQL::WideBVH<float, 3, 4>::node_t*>(const_cast<void*>(index.nodes.data()));
+  view.wide.numNodes = index.n_nodes;
+  view.wide.primIDs = const_cast<uint32_t*>(index.prim_ids.data());
+  view.wide.numPrims = static_cast<uint32_t>(index.prim_ids.size());
   view.bvh.nodes =
       static_cast<cuBQL::BinaryBVH<float, 3>::node_t*>(const_cast<void*>(index.nodes.data()));
   view.bvh.numNodes = index.n_nodes;
@@ -58,6 +66,10 @@ __device__ __forceinline__ void SmForEachLeaf(const SmView& view, const cuBQL::b
     leaf(&only, size_t(1));
     return;
   }
+  if (view.width == 4) {
+    cuBQL::fixedBoxQuery::forEachLeaf(leaf, view.wide, query);
+    return;
+  }
   cuBQL::fixedBoxQuery::forEachLeaf(leaf, view.bvh, query);
 }
 
@@ -67,6 +79,10 @@ __device__ __forceinline__ void SmForEachPrim(const SmView& view, const cuBQL::r
   if (view.n_boxes == 0) return;
   if (view.n_boxes == 1) {
     prim(uint32_t(0));
+    return;
+  }
+  if (view.width == 4) {
+    cuBQL::fixedRayQuery::forEachPrim(prim, view.wide, ray);
     return;
   }
   cuBQL::fixedRayQuery::forEachPrim(prim, view.bvh, ray);
