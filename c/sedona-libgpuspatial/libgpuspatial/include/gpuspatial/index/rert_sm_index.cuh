@@ -106,8 +106,15 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
   cuBQL::BuildConfig config(CoreDispatch::Get().leaf());
   if (CoreDispatch::Get().sah()) config.enableSAH();
   cuBQL::BinaryBVH<float, 3> bvh;
-  cuBQL::gpuBuilder(bvh, reinterpret_cast<const cuBQL::box3f*>(boxes), static_cast<uint32_t>(n),
-                    config, stream.value());
+  const auto* cubql_boxes = reinterpret_cast<const cuBQL::box3f*>(boxes);
+  const int radix = CoreDispatch::Get().radix();
+  if (radix == 64) {
+    cuBQL::cuda::radixBuilder<uint64_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
+  } else if (radix == 32) {
+    cuBQL::cuda::radixBuilder<uint32_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
+  } else {
+    cuBQL::gpuBuilder(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
+  }
   index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * bvh.numNodes, stream);
   index.prim_ids.resize(bvh.numPrims, stream);
   cudaMemcpyAsync(index.nodes.data(), bvh.nodes, index.nodes.size(), cudaMemcpyDeviceToDevice,
