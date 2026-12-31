@@ -252,11 +252,13 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    rert_scope.WalkBegins();  // ReRT-Mux
     if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params); else  // ReRT-Mux
     rt_engine_->Render(
         stream, GetPolygonPointQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), 1, 1},
         ArrayView<char>((char*)params_buffer.data(), params_buffer.size()));
+    rert_scope.WalkEnds();  // ReRT-Mux
 
     thrust::transform(
         rmm::exec_policy_nosync(stream),
@@ -434,6 +436,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    rert_scope.WalkBegins();  // ReRT-Mux
     // ReRT-Mux: RERT_SM_TRAVERSAL, on the SMs
     if (rert_scope.sm()) detail::RertSmRefine(stream, rert_shared ? rert_shared->sm : rert_sm, params); else
     // ReRT-Mux: with RERT_SPLIT_REFINE, traversal in the launch and the segment tests in a CUDA kernel
@@ -444,6 +447,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
         stream, GetMultiPolygonPointQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), 1, 1},
         ArrayView<char>((char*)params_buffer.data(), params_buffer.size()));
+    rert_scope.WalkEnds();  // ReRT-Mux
 
     rert_stats.emplace("eval.filter", stream.value());  // ReRT-Mux
     thrust::transform(
@@ -1020,11 +1024,13 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    rert_scope.WalkBegins();  // ReRT-Mux
     if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params, THREADS_PER_PAIR); else  // ReRT-Mux
     rt_engine_->Render(
         stream, GetPolygonPolygonQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), THREADS_PER_PAIR, 1},
         ArrayView<char>((char*)params_buffer.data(), params_buffer.size()));
+    rert_scope.WalkEnds();  // ReRT-Mux
   }
 }
 
@@ -1155,11 +1161,13 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    rert_scope.WalkBegins();  // ReRT-Mux
     if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params, THREADS_PER_PAIR); else  // ReRT-Mux
     rt_engine_->Render(
         stream, GetMultiPolygonPolygonQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), THREADS_PER_PAIR, 1},
         ArrayView<char>((char*)params_buffer.data(), params_buffer.size()));
+    rert_scope.WalkEnds();  // ReRT-Mux
   }
 }
 

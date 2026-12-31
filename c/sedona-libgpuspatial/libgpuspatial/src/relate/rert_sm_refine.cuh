@@ -58,6 +58,7 @@
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
 
+#include <optional>
 #include <type_traits>
 
 namespace gpuspatial {
@@ -68,7 +69,7 @@ namespace detail {
 class RertSmRefineScope {
  public:
   RertSmRefineScope(const rmm::cuda_stream_view& stream, size_t pairs)
-      : stream_(stream), ticket_(pairs, rert::CoreDispatch::kRefine) {}
+      : stream_(stream), pairs_(pairs), ticket_(pairs, rert::CoreDispatch::kRefine) {}
   ~RertSmRefineScope() {
     // the launch and the kernel are asynchronous: wait, then the ticket (destroyed next) gives the slot back
     if (rert::CoreDispatch::Get().enabled()) cudaStreamSynchronize(stream_.value());
@@ -76,10 +77,24 @@ class RertSmRefineScope {
   RertSmRefineScope(const RertSmRefineScope&) = delete;
   RertSmRefineScope& operator=(const RertSmRefineScope&) = delete;
   bool sm() const { return ticket_.sm(); }
+  // RERT_SM_TRAVERSAL_LOG: the launch or the kernel alone is what runs between these two, as the phase
+  // refine_walk.  Both wait for the device, so nothing issued earlier is counted.
+  void WalkBegins() {
+    if (!rert::CoreDispatch::Get().logged()) return;
+    cudaStreamSynchronize(stream_.value());
+    walk_.emplace("refine_walk", pairs_, sm());
+  }
+  void WalkEnds() {
+    if (!walk_) return;
+    cudaStreamSynchronize(stream_.value());
+    walk_.reset();
+  }
 
  private:
   rmm::cuda_stream_view stream_;
+  size_t pairs_;
   rert::CoreDispatch::Ticket ticket_;
+  std::optional<rert::CoreDispatch::Phase> walk_;
 };
 
 // The point-in-polygon ray of the shaders, from (x, y) on plane z along +x for tmax, as the box it sweeps.  The

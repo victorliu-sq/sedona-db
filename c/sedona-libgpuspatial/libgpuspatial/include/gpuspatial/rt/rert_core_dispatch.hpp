@@ -40,9 +40,11 @@
 // RERT_SM_TRAVERSAL_BUILD=sah: cuBQL's SAH builder instead of the spatial median one.
 // RERT_SM_TRAVERSAL_STATS=1: at exit, per step, how many went where and why.
 // RERT_SM_TRAVERSAL_LOG=<file>: one line per step when it ends:
-//   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy
+//   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms
 // start_ms from the first step of the process, rt_busy / sm_busy the counted steps on the RT cores / on the SMs
-// at the moment this one was placed (not counting itself).
+// at the moment this one was placed (not counting itself), unix_ms the start as wall-clock time.
+// The log is also written with RERT_SM_TRAVERSAL off, and it has one more line (why = phase) for every part of
+// a step, see Phase: step = filter_build | filter_walk | refine_boxes | refine_build | refine_walk.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -71,9 +73,36 @@ class CoreDispatch {
     static CoreDispatch dispatch;
     return dispatch;
   }
+
+  // RERT_SM_TRAVERSAL_LOG: one part of a step, a line when it ends.  filter_build / refine_build: building a
+  // BVH (n = its boxes); refine_boxes: computing those boxes; filter_walk / refine_walk: the launch or the
+  // kernel that walks it (n = its rays).  The time is that of the device's work only if the caller waits for the
+  // device before and at the end of the part (logged()).  Without the log it does nothing.
+  class Phase {
+   public:
+    Phase(const char* step, size_t n, bool sm) : step_(step), n_(n), sm_(sm) {
+      if (Get().log_ != nullptr) start_ = std::chrono::steady_clock::now();
+    }
+    ~Phase() { End(); }
+    Phase(const Phase&) = delete;
+    Phase& operator=(const Phase&) = delete;
+    void set_n(size_t n) { n_ = n; }
+    void End() {
+      if (step_ != nullptr && Get().log_ != nullptr) Get().LogLine(start_, step_, n_, sm_, "phase", 0, 0);
+      step_ = nullptr;
+    }
+
+   private:
+    const char* step_;
+    size_t n_;
+    bool sm_;
+    std::chrono::steady_clock::time_point start_;
+  };
   bool enabled() const { return mode_ != 0; }
   // true when steps of this kind can be sent to the SMs, so the second BVH is needed
   bool enabled(Stage stage) const { return mode_ != 0 && (stages_ & (1 << stage)) != 0; }
+  // true when RERT_SM_TRAVERSAL_LOG is written: callers then wait for the device where a Phase ends
+  bool logged() const { return log_ != nullptr; }
   int leaf() const { return leaf_; }
   bool sah() const { return sah_; }
 
@@ -161,12 +190,15 @@ class CoreDispatch {
     sah_ = b != nullptr && std::strcmp(b, "sah") == 0;
     stats_ = env("RERT_SM_TRAVERSAL_STATS", 0) != 0;
     const char* log = std::getenv("RERT_SM_TRAVERSAL_LOG");
-    if (mode_ != 0 && log != nullptr && log[0] != '\0') {
+    if (log != nullptr && log[0] != '\0') {
       log_ = std::fopen(log, "w");
       if (log_ != nullptr) {
-        std::fprintf(log_, "start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy\n");
+        std::fprintf(log_, "start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms\n");
       }
       epoch_ = std::chrono::steady_clock::now();
+      epoch_unix_ms_ = std::chrono::duration<double, std::milli>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
     }
   }
   ~CoreDispatch() {
@@ -183,13 +215,17 @@ class CoreDispatch {
     }
   }
   void Log(const Ticket& t) {
+    LogLine(t.start_, t.stage_ == kFilter ? "filter" : "refine", t.rays_, t.sm_, WhyName(t.why_),
+            t.rt_busy_, t.sm_busy_);
+  }
+  void LogLine(std::chrono::steady_clock::time_point start, const char* step, size_t rays, bool sm,
+               const char* why, int rt_busy, int sm_busy) {
     auto now = std::chrono::steady_clock::now();
+    const double start_ms = std::chrono::duration<double, std::milli>(start - epoch_).count();
     std::lock_guard<std::mutex> lock(log_mutex_);
-    std::fprintf(log_, "%.3f,%.3f,%s,%zu,%s,%s,%d,%d\n",
-                 std::chrono::duration<double, std::milli>(t.start_ - epoch_).count(),
-                 std::chrono::duration<double, std::milli>(now - t.start_).count(),
-                 t.stage_ == kFilter ? "filter" : "refine", t.rays_, t.sm_ ? "sm" : "rt",
-                 WhyName(t.why_), t.rt_busy_, t.sm_busy_);
+    std::fprintf(log_, "%.3f,%.3f,%s,%zu,%s,%s,%d,%d,%.3f\n", start_ms,
+                 std::chrono::duration<double, std::milli>(now - start).count(), step, rays,
+                 sm ? "sm" : "rt", why, rt_busy, sm_busy, epoch_unix_ms_ + start_ms);
   }
 
   int mode_ = 0;  // 0 RT cores only, 1 SMs only, 2 mixed
@@ -204,6 +240,7 @@ class CoreDispatch {
   std::FILE* log_ = nullptr;
   std::mutex log_mutex_;
   std::chrono::steady_clock::time_point epoch_;
+  double epoch_unix_ms_ = 0;
 };
 
 }  // namespace rert

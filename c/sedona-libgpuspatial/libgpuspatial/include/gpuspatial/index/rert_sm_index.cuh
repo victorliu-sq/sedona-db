@@ -23,6 +23,11 @@
 //   SmPointQuery  for every probe point, the boxes that cover it
 //   SmBoxQuery    for every probe box, the boxes that intersect it (what the forward and the backward launch
 //                 find together; no BVH over the probe boxes is needed)
+// An index over points keeps boxes of groups of points, and the BVH is over those boxes:
+//   SmPointQuery          for every probe point, the groups whose box covers it (the index then compares the
+//                         points of those groups, as after the launch)
+//   SmPointGroupsBoxQuery for every probe box, the indexed points it covers (what point_query.cu finds when
+//                         the indexed points are cast at a BVH over the probe boxes; no such BVH is needed)
 // The nodes are copied into RMM buffers of the index, so they live and are freed like its other device data.
 // Include from one .cu file only, after defining CUBQL_GPU_BUILDER_IMPLEMENTATION.
 #include "gpuspatial/index/rert_sm_bvh.hpp"
@@ -183,6 +188,46 @@ void SmBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BO
               } else {
                 auto tail = rect1_ids.Append(rect1_id);
                 rect2_ids[tail] = i;
+              }
+            }
+          }
+          return CUBQL_CONTINUE_TRAVERSAL;
+        };
+        SmForEachLeaf(view, q, leaf);
+        if (found > 0) atomicAdd(count, found);
+      });
+}
+
+// groups: the boxes of the index's groups of points; group g holds points[reordered[ranges[g] .. ranges[g + 1])].
+// rects: the probe boxes.  Appends (probe box, point) like point_query.cu with the roles of that launch.
+template <typename POINT_T, typename BOX_T>
+void SmPointGroupsBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream,
+                           ArrayView<BOX_T> groups, ArrayView<POINT_T> points,
+                           ArrayView<uint32_t> ranges, ArrayView<uint32_t> reordered,
+                           ArrayView<BOX_T> rects, uint32_t* count, QueueView<uint32_t> rect_ids,
+                           ArrayView<uint32_t> point_ids) {
+  const auto view = SmViewOf(index);
+  thrust::for_each(
+      rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
+      thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(rects.size())),
+      [=] __device__(uint32_t i) mutable {
+        const BOX_T rect = rects[i];
+        if (!rect.valid()) return;
+        const cuBQL::box3f q = detail::SmBox(rect);
+        uint32_t found = 0;
+        auto leaf = [&](const uint32_t* prims, size_t n) -> int {
+          for (size_t k = 0; k < n; k++) {
+            const uint32_t group = prims[k];
+            if (!groups[group].intersects(rect)) continue;
+            for (uint32_t j = ranges[group]; j < ranges[group + 1]; j++) {
+              const uint32_t point_id = reordered[j];
+              const POINT_T p = points[point_id];
+              if (p.empty() || !rect.covers(p)) continue;
+              if (count != nullptr) {
+                found++;
+              } else {
+                auto tail = rect_ids.Append(i);
+                point_ids[tail] = point_id;
               }
             }
           }

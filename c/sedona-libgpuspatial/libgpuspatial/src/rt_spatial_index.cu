@@ -351,17 +351,21 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
     aabbs = std::move(detail::ComputeAABBs(stream, ArrayView<box_t>(rects_)));
   }
 
+  if (rert::CoreDispatch::Get().logged()) stream.sync();  // ReRT-Mux: the boxes are not part of the build
   {
+    rert::CoreDispatch::Phase rert_phase("filter_build", aabbs.size(), false);  // ReRT-Mux
     rert::OptixHomeScope rert_home;  // ReRT-Mux: RERT_OPTIX_CONTEXTS, every context copies this BVH
     handle_ = rert_engine()->BuildAccelCustom(stream.get(), ArrayView<OptixAabb>(aabbs),
                                                   bvh_buffer_, config_.prefer_fast_build,
                                                   config_.compact);
     rert_engine()->RertForgetHandle(handle_);
+    if (rert::CoreDispatch::Get().logged()) stream.sync();  // ReRT-Mux
   }
   stream.sync();
-  // ReRT-Mux: RERT_SM_TRAVERSAL, the same boxes as a BVH for the SMs
-  if (rert::CoreDispatch::Get().enabled(rert::CoreDispatch::kFilter) && !indexing_points_ &&
-      rects_.size() > 0) {
+  // ReRT-Mux: RERT_SM_TRAVERSAL, the same boxes as a BVH for the SMs (of an index over points: the boxes of
+  // its groups of points, which ComputeAABBs left in rects_)
+  if (rert::CoreDispatch::Get().enabled(rert::CoreDispatch::kFilter) && rects_.size() > 0) {
+    rert::CoreDispatch::Phase rert_phase("filter_build", rects_.size(), true);
     rert_sm_ = std::make_shared<rert::SmIndex>();
     rert::SmBuild(*rert_sm_, stream, ArrayView<box_t>(rects_));
   }
@@ -463,9 +467,12 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
     thrust::transform(
         rmm::exec_policy_nosync(stream), d_rects.begin(), d_rects.end(), aabbs.begin(),
         [] __device__(const box_t& mbr) -> OptixAabb { return mbr.ToOptixAabb(); });
+    if (rert::CoreDispatch::Get().logged()) stream.sync();  // ReRT-Mux
+    rert::CoreDispatch::Phase rert_phase("filter_build", n_rects, false);  // ReRT-Mux
     ctx.handle = rert_engine()->BuildAccelCustom(
         stream.get(), ArrayView<OptixAabb>(aabbs), ctx.bvh_buffer,
         config_.prefer_fast_build, config_.compact);
+    if (rert::CoreDispatch::Get().logged()) stream.sync();  // ReRT-Mux
   }
 #ifdef GPUSPATIAL_PROFILING
   ctx.stream.synchronize();
@@ -493,18 +500,27 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
     }
   };
 
+  // ReRT-Mux: RERT_SM_TRAVERSAL_LOG, the two passes as two phases (each ends where the stream is waited for)
+  const size_t rert_rays = rert_points != nullptr ? d_points.size() : n_rects;
+  if (rert::CoreDispatch::Get().logged()) stream.sync();
+  std::optional<rert::CoreDispatch::Phase> rert_phase;
+  rert_phase.emplace("filter_walk", rert_rays, ctx.rert_sm);
   // first pass: counting
   query(true /* counting */);
 
   auto cap = ctx.counter->value(stream);
+  rert_phase.reset();  // ReRT-Mux
   if (cap == 0) {
     return;
   }
   allocateResultBuffer(ctx, cap);
+  if (rert::CoreDispatch::Get().logged()) stream.sync();  // ReRT-Mux
+  rert_phase.emplace("filter_walk", rert_rays, ctx.rert_sm);  // ReRT-Mux
   // second pass: retrieve results
   query(false /* counting */);
 
   auto result_size = ctx.build_indices.size(stream);
+  rert_phase.reset();  // ReRT-Mux
   ArrayView<index_t> v_build_indices(ctx.build_indices.data(), result_size);
   ArrayView<index_t> v_probe_indices(ctx.probe_indices.data(), result_size);
 
@@ -559,6 +575,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildPoint(SpatialIndexContext& ctx,
 
   launch_params.rects = ArrayView<box_t>(rects_);
   launch_params.points = points;
+  if (!ctx.rert_sm)  // ReRT-Mux: RERT_SM_TRAVERSAL, the SMs need no handle
   launch_params.handle =
       rert_engine()->RertHandleInSlot(handle_, bvh_buffer_);  // ReRT-Mux: RERT_OPTIX_CONTEXTS
 
@@ -571,6 +588,10 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildPoint(SpatialIndexContext& ctx,
                                sizeof(launch_params_t), cudaMemcpyHostToDevice,
                                ctx.stream));
 
+    if (ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL, the groups whose box covers a probe point
+      rert::SmPointQuery(*rert_sm_, ctx.stream, ArrayView<box_t>(rects_), points,
+                         ctx.counter->data(), QueueView<index_t>(), ArrayView<index_t>());
+    } else
     filter(ctx, dim_x);
   } else {
     auto cap = ctx.build_indices.capacity();
@@ -587,6 +608,10 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildPoint(SpatialIndexContext& ctx,
                                sizeof(launch_params_t), cudaMemcpyHostToDevice,
                                ctx.stream));
 
+    if (ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL
+      rert::SmPointQuery(*rert_sm_, ctx.stream, ArrayView<box_t>(rects_), points, nullptr,
+                         rect_ids.DeviceObject(), ArrayView<index_t>(point_ids));
+    } else
     filter(ctx, dim_x);
 
     detail::RefineExactPoints<point_t, index_t>(
@@ -602,6 +627,16 @@ template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildPoint(SpatialIndexContext& ctx,
                                                        ArrayView<box_t> rects,
                                                        bool counting) const {
+  if (ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL, the indexed points a probe box covers
+    rert::SmPointGroupsBoxQuery(
+        *rert_sm_, ctx.stream, ArrayView<box_t>(rects_), ArrayView<point_t>(points_),
+        ArrayView<index_t>(point_ranges_), ArrayView<index_t>(reordered_point_indices_), rects,
+        counting ? ctx.counter->data() : nullptr,
+        counting ? QueueView<index_t>() : ctx.build_indices.DeviceObject(),
+        counting ? ArrayView<index_t>()
+                 : ArrayView<index_t>(ctx.probe_indices.data(), ctx.probe_indices.size()));
+    return;
+  }
   using launch_params_t = detail::LaunchParamsPointQuery<point_t>;
 
   ctx.shader_id = GetPointQueryShaderId<point_t>();
