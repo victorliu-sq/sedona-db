@@ -100,7 +100,9 @@ class Module {
   int get_n_attribute() const { return n_attribute_; }
 
   OptixPipelineCompileOptions get_pipeline_compile_options() const {
-    OptixPipelineCompileOptions options;
+    // ReRT-Mux: zeroed, OptiX 9 added fields that are not set below (pipelineLaunchParamsSizeInBytes,
+    // allowClusteredGeometry)
+    OptixPipelineCompileOptions options = {};
     options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
     options.usesMotionBlur = false;
     options.numPayloadValues = n_payload_;

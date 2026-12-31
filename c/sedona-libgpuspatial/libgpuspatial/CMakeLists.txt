@@ -97,9 +97,11 @@ rapids_cpm_rapids_logger(BUILD_EXPORT_SET gpuspatial-exports INSTALL_EXPORT_SET
                          gpuspatial-exports)
 create_logger_macros(GPUSPATIAL "gpuspatial::default_logger()" include/gpuspatial)
 
+# ReRT-Mux: the OptiX headers are 9.1.0 (upstream: v8.0.0,
+# SHA256=c4b0ac2d2800ed35b4a2518f8db5ea40b279d6507db64e15c06c921d23d366a8)
 fetchcontent_declare(OptiX
-                     URL https://github.com/NVIDIA/optix-dev/archive/refs/tags/v8.0.0.zip
-                     URL_HASH SHA256=c4b0ac2d2800ed35b4a2518f8db5ea40b279d6507db64e15c06c921d23d366a8
+                     URL https://github.com/NVIDIA/optix-dev/archive/refs/tags/v9.1.0.zip
+                     URL_HASH SHA256=1899c049bfe523755eade3aa24aa3dc975eb40d022160536aa32841f69ce3d08
                      DOWNLOAD_EXTRACT_TIMESTAMP false)
 fetchcontent_makeavailable(OptiX)
 
