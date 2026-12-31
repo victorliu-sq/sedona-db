@@ -116,7 +116,24 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
   } else if (CoreDispatch::Get().sah()) {
     cuBQL::gpuBuilder(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
   } else {
-    SmBuildTree(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
+    SmBuildOptions options;
+    options.centers = CoreDispatch::Get().build_centers();
+    options.small_nodes = CoreDispatch::Get().build_small_nodes();
+    if (CoreDispatch::Get().build_in_place()) {
+      options.nodes_at = [&](size_t nodes) -> void* {
+        index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * nodes, stream);
+        return index.nodes.data();
+      };
+      options.prims_at = [&](size_t prims) -> void* {
+        index.prim_ids.resize(prims, stream);
+        return index.prim_ids.data();
+      };
+      SmBuildTree(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value(), options);
+      index.n_nodes = bvh.numNodes;
+      stream.synchronize();
+      return;  // the tree is in the index's own buffers: nothing to copy or free
+    }
+    SmBuildTree(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value(), options);
   }
   index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * bvh.numNodes, stream);
   index.prim_ids.resize(bvh.numPrims, stream);

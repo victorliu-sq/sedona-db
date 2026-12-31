@@ -34,14 +34,44 @@
 //     selectSplits and updatePrims_shm with that one difference.)
 // On an L4 (CUDA 13.5) one build takes 0.37 -> 0.09 ms over 331 boxes, 0.73 -> 0.22 ms over 9,000 and
 // 1.74 -> 1.03 ms over 188,000 (two kernels a pass: 0.44 and 1.34 ms).
+//
+// Three more changes, each behind a switch of its own that is off unless set (rt/rert_core_dispatch.hpp), for
+// trees over more than kSmBuildOneBlock boxes.  The tree stays the same.
+//   RERT_SM_BUILD_IN_PLACE=1       the nodes and the list of boxes are written where the caller keeps them
+//                                  (SmBuildOptions::nodes_at, prims_at), not into arrays of cuBQL's that the
+//                                  caller then copies.
+//   RERT_SM_BUILD_SMALL_NODES=<n>  the split phase stops at nodes of at most n boxes (n <= kSmBuildSmallNodes);
+//                                  after the boxes are sorted by node, one thread a node splits it to the end
+//                                  by the same rule (SmBuildSplitSmallNodes).  This saves the last passes over
+//                                  all the boxes.  Only with one box a leaf, cuBQL's default.
+//   RERT_SM_BUILD_CENTERS=1        a box's centre is computed once and a pass reads it (12 bytes) in place of
+//                                  the box (24 bytes).
+// Measured on an L4 inside SedonaDB, one tree built at a time (SpatialBench sf1, the refinement trees of Q10:
+// 1,925,389 boxes a tree, and of Q11: 622,481), ms a tree: none 19.5 and 5.8; in place 18.4 and 5.5; small
+// nodes of 32 17.3 and 5.2; centers 16.2 and 5.0; all three 13.4 and 4.2 (OptiX: 7.3 and 2.4).  Every variant
+// leaves every box in a leaf of the same depth.  The kernel of the small nodes keeps a node's boxes in arrays
+// of the thread: about 40 MiB more of the device for a CUDA context when the limit was 64 boxes, hence 32.
 // Include from one .cu file only (through index/rert_sm_index.cuh).
 #include <cuBQL/bvh.h>
 #include <cuBQL/builder/cuda.h>
 
 #include <cooperative_groups.h>
 
+#include <functional>
+
 namespace gpuspatial {
 namespace rert {
+
+// How SmBuildTree builds (see the top of this file); the default is none of the three.
+struct SmBuildOptions {
+  bool centers = false;
+  uint32_t small_nodes = 0;
+  // Where the tree goes: each is called once with the number of entries (nodes; boxes) and returns device
+  // memory for them.  Unset: arrays of cuBQL's, which the caller frees with cuBQL::cuda::free.
+  std::function<void*(size_t)> nodes_at;
+  std::function<void*(size_t)> prims_at;
+};
+
 namespace detail {
 
 struct SmBuildState {
@@ -56,10 +86,14 @@ constexpr uint32_t kSmBuildOneBlock = 1024;
 // build faster).
 constexpr uint32_t kSmBuildGridThreads = 256;
 constexpr uint32_t kSmBuildGridBlocks = 48;
+// SmBuildSplitSmallNodes: the most boxes of a node that one thread splits (what a thread keeps of them).
+constexpr uint32_t kSmBuildSmallNodes = 32;
 
 using SmTempNode = cuBQL::gpuBuilder_impl::TempNode<float, 3>;
 using SmNodeState = cuBQL::gpuBuilder_impl::NodeState;
 using SmPrimState = cuBQL::gpuBuilder_impl::PrimState;
+
+__device__ __forceinline__ float SmCoordinate(cuBQL::vec3f v, int dim) { return v[dim]; }
 
 __global__ void SmBuildInit(SmBuildState* state, SmNodeState* nodeStates, SmTempNode* nodes) {
   state->numNodes = 2;
@@ -351,9 +385,10 @@ __global__ void SmBuildSplitSmall(SmBuildState* state, SmNodeState* nodeStates, 
 // The split phase in one kernel of several blocks.  As SmBuildSplitSmall, with grid.sync() for __syncthreads,
 // the number of nodes in the build state, and a block's sums for the first nodes of a pass kept in shared
 // memory first, as cuBQL's updatePrims_shm does.
+// With centers (RERT_SM_BUILD_CENTERS), the boxes' centres are written there first and the passes read them.
 __global__ void SmBuildSplitGrid(SmBuildState* state, SmNodeState* nodeStates, SmTempNode* nodes,
                                  SmPrimState* primStates, const cuBQL::box3f* primBoxes, int numPrims,
-                                 cuBQL::BuildConfig buildConfig) {
+                                 cuBQL::BuildConfig buildConfig, cuBQL::vec3f* centers) {
   using namespace cuBQL::gpuBuilder_impl;
   using box_t = cuBQL::box3f;
   enum { D = 3, numShm = 512 };
@@ -379,6 +414,7 @@ __global__ void SmBuildSplitGrid(SmBuildState* state, SmNodeState* nodeStates, S
     auto& me = primStates[primID];
     me.primID = primID;
     const box_t box = primBoxes[primID];
+    if (centers != nullptr) centers[primID] = box.center();
     if (box.get_lower(0) <= box.get_upper(0)) {
       me.nodeID = 0;
       me.done = false;
@@ -471,21 +507,20 @@ __global__ void SmBuildSplitGrid(SmBuildState* state, SmNodeState* nodeStates, S
         continue;
       }
       const auto split = nodes[me.nodeID].openNode;
-      const box_t primBox = primBoxes[me.primID];
+      const cuBQL::vec3f primCenter = centers != nullptr ? centers[me.primID] : primBoxes[me.primID].center();
       int side = 0;
       if (split.dim == -1) {
         side = (atomicAdd(&nodes[me.nodeID].openNode.tieBreaker, 1) & 1);
       } else {
-        const float center = 0.5f * (primBox.get_lower(split.dim) + primBox.get_upper(split.dim));
-        side = (center >= split.pos);
+        side = (SmCoordinate(primCenter, split.dim) >= split.pos);
       }
       int newNodeID = split.offset + side;
       auto& myBranch = nodes[newNodeID].openBranch;
       if (newNodeID - begin < numShm) {
-        atomic_grow(l_boxes[newNodeID - begin], primBox.center());
+        atomic_grow(l_boxes[newNodeID - begin], primCenter);
         atomicAdd(&l_count[newNodeID - begin], 1);
       } else {
-        atomic_grow(myBranch.centBounds, primBox.center());
+        atomic_grow(myBranch.centBounds, primCenter);
         atomicAdd(&myBranch.count, 1);
       }
       primStates[primID].nodeID = newNodeID;
@@ -503,13 +538,92 @@ __global__ void SmBuildSplitGrid(SmBuildState* state, SmNodeState* nodeStates, S
   }
 }
 
+// RERT_SM_BUILD_SMALL_NODES: one thread a node that the split phase left as a leaf of more than one box (at
+// most kSmBuildSmallNodes), after the boxes are sorted by node and the leaves know where their boxes are in
+// that list.  The thread splits the node to leaves of one box by the rule of the passes: the middle of the
+// centres' bounds along their widest side, lower centres to the first child; where that does not part them,
+// half to each child (what the passes' tie breaker comes to).  A split of k boxes always gives each child a
+// box, so the node takes 2k - 2 new nodes, which the thread reserves at once.  Its boxes are put back into the
+// list in the order of its leaves.
+__global__ void SmBuildSplitSmallNodes(SmBuildState* state, SmTempNode* nodes, int numNodes, uint32_t* primIDs,
+                                       const cuBQL::box3f* primBoxes, const cuBQL::vec3f* centers) {
+  const int nodeID = blockIdx.x * blockDim.x + threadIdx.x;
+  if (nodeID >= numNodes || nodeID == 1) return;
+  const auto leaf = nodes[nodeID].doneNode;
+  const int k = static_cast<int>(leaf.count);
+  if (k < 2 || k > static_cast<int>(kSmBuildSmallNodes)) return;
+  uint32_t ids[kSmBuildSmallNodes];
+  cuBQL::vec3f at[kSmBuildSmallNodes];
+  for (int i = 0; i < k; i++) {
+    ids[i] = primIDs[leaf.offset + i];
+    at[i] = centers != nullptr ? centers[ids[i]] : primBoxes[ids[i]].center();
+  }
+  uint32_t next = atomicAdd(&state->numNodes, static_cast<uint32_t>(2 * (k - 1)));
+  struct Range {
+    uint16_t begin, end;
+    uint32_t node;
+  };
+  Range stack[kSmBuildSmallNodes];
+  int top = 0;
+  stack[top++] = Range{0, static_cast<uint16_t>(k), static_cast<uint32_t>(nodeID)};
+  while (top > 0) {
+    const Range r = stack[--top];
+    const int count = r.end - r.begin;
+    if (count == 1) {
+      nodes[r.node].doneNode.offset = leaf.offset + r.begin;
+      nodes[r.node].doneNode.count = 1;
+      continue;
+    }
+    cuBQL::vec3f lower = at[r.begin], upper = at[r.begin];
+    for (int i = r.begin + 1; i < r.end; i++) {
+      lower = min(lower, at[i]);
+      upper = max(upper, at[i]);
+    }
+    float widestWidth = 0.f, widestLo = 0.f, widestHi = 0.f, widestCtr = 0.f;
+    int widestDim = -1;
+    for (int d = 0; d < 3; d++) {
+      const float lo = SmCoordinate(lower, d), hi = SmCoordinate(upper, d);
+      const float width = hi - lo;
+      if (width <= widestWidth) continue;
+      widestWidth = width;
+      widestDim = d;
+      widestLo = lo;
+      widestHi = hi;
+      widestCtr = 0.5f * (hi + lo);
+    }
+    int middle = r.begin + (count + 1) / 2;  // the tie breaker: every other box to the first child
+    if (widestDim >= 0 && widestCtr != widestLo && widestCtr != widestHi) {
+      int i = r.begin, j = r.end - 1;
+      while (true) {
+        while (i <= j && SmCoordinate(at[i], widestDim) < widestCtr) i++;
+        while (i <= j && SmCoordinate(at[j], widestDim) >= widestCtr) j--;
+        if (i >= j) break;
+        const uint32_t id = ids[i];
+        ids[i] = ids[j];
+        ids[j] = id;
+        const cuBQL::vec3f v = at[i];
+        at[i] = at[j];
+        at[j] = v;
+      }
+      if (i > r.begin && i < r.end) middle = i;
+    }
+    const uint32_t child = next;
+    next += 2;
+    nodes[r.node].doneNode.offset = child;
+    nodes[r.node].doneNode.count = 0;
+    stack[top++] = Range{static_cast<uint16_t>(middle), r.end, child + 1};
+    stack[top++] = Range{r.begin, static_cast<uint16_t>(middle), child};
+  }
+  for (int i = 0; i < k; i++) primIDs[leaf.offset + i] = ids[i];
+}
+
 // Launches SmBuildSplitGrid; false where the device or the context cannot run that many blocks at once.
 inline bool SmBuildSplitGridLaunch(SmBuildState* state, SmNodeState* nodeStates, SmTempNode* nodes,
                                    SmPrimState* primStates, const cuBQL::box3f* boxes, int numPrims,
-                                   cuBQL::BuildConfig config, cudaStream_t s) {
+                                   cuBQL::BuildConfig config, cuBQL::vec3f* centers, cudaStream_t s) {
   uint32_t blocks = cuBQL::divRoundUp(static_cast<uint32_t>(numPrims), kSmBuildGridThreads);
   if (blocks > kSmBuildGridBlocks) blocks = kSmBuildGridBlocks;
-  void* args[] = {&state, &nodeStates, &nodes, &primStates, &boxes, &numPrims, &config};
+  void* args[] = {&state, &nodeStates, &nodes, &primStates, &boxes, &numPrims, &config, &centers};
   const cudaError_t rc = cudaLaunchCooperativeKernel(reinterpret_cast<void*>(SmBuildSplitGrid), dim3(blocks),
                                                      dim3(kSmBuildGridThreads), args, 0, s);
   if (rc == cudaSuccess) return true;
@@ -522,7 +636,7 @@ inline bool SmBuildSplitGridLaunch(SmBuildState* state, SmNodeState* nodeStates,
 // What cuBQL::gpuBuilder(bvh, boxes, n, config, stream) builds for the spatial median method; the caller frees
 // bvh with cuBQL::cuda::free.
 inline void SmBuildTree(cuBQL::BinaryBVH<float, 3>& bvh, const cuBQL::box3f* boxes, uint32_t n,
-                        cuBQL::BuildConfig config, cudaStream_t s) {
+                        cuBQL::BuildConfig config, cudaStream_t s, const SmBuildOptions& options = {}) {
   namespace impl = cuBQL::gpuBuilder_impl;
   using impl::_ALLOC;
   using impl::_FREE;
@@ -540,6 +654,17 @@ inline void SmBuildTree(cuBQL::BinaryBVH<float, 3>& bvh, const cuBQL::box3f* box
   _ALLOC(primStates, numPrims, s, mem);
   _ALLOC(buildState, 1, s, mem);
 
+  // the three options, for a tree whose split phase is the cooperative kernel
+  const bool grid_path = n > detail::kSmBuildOneBlock;
+  cuBQL::vec3f* centers = 0;
+  if (grid_path && options.centers) _ALLOC(centers, numPrims, s, mem);
+  uint32_t small_nodes = 0;
+  if (grid_path && config.makeLeafThreshold == 1 && options.small_nodes > 1) {
+    small_nodes = options.small_nodes < detail::kSmBuildSmallNodes ? options.small_nodes : detail::kSmBuildSmallNodes;
+  }
+  cuBQL::BuildConfig split_config = config;
+  if (small_nodes > 0) split_config.makeLeafThreshold = static_cast<int>(small_nodes);
+
   detail::SmBuildState h;
   if (n <= detail::kSmBuildOneBlock) {
     detail::SmBuildSplitSmall<<<1, 1024, 0, s>>>(buildState, nodeStates, tempNodes, primStates, boxes, numPrims,
@@ -547,10 +672,15 @@ inline void SmBuildTree(cuBQL::BinaryBVH<float, 3>& bvh, const cuBQL::box3f* box
     CUBQL_CUDA_CALL(MemcpyAsync(&h, buildState, sizeof(h), cudaMemcpyDeviceToHost, s));
     CUBQL_CUDA_CALL(StreamSynchronize(s));
   } else if (detail::SmBuildSplitGridLaunch(buildState, nodeStates, tempNodes, primStates, boxes, numPrims,
-                                            config, s)) {
+                                            split_config, centers, s)) {
     CUBQL_CUDA_CALL(MemcpyAsync(&h, buildState, sizeof(h), cudaMemcpyDeviceToHost, s));
     CUBQL_CUDA_CALL(StreamSynchronize(s));
   } else {
+    small_nodes = 0;  // the passes below split to the end
+    if (centers != 0) {
+      _FREE(centers, s, mem);
+      centers = 0;
+    }
     detail::SmBuildInit<<<1, 1, 0, s>>>(buildState, nodeStates, tempNodes);
     impl::initPrims<<<cuBQL::divRoundUp(numPrims, 128), 128, 0, s>>>(tempNodes, primStates, boxes, n);
 
@@ -575,7 +705,7 @@ inline void SmBuildTree(cuBQL::BinaryBVH<float, 3>& bvh, const cuBQL::box3f* box
       passes = 4;
     }
   }
-  const int numNodes = static_cast<int>(h.numNodes);
+  int numNodes = static_cast<int>(h.numNodes);
 
   // from here on as cuBQL: sort {box, node}, write the boxes' list and the leaves' offsets, write the nodes
   uint8_t* d_temp_storage = NULL;
@@ -590,12 +720,28 @@ inline void SmBuildTree(cuBQL::BinaryBVH<float, 3>& bvh, const cuBQL::box3f* box
   _FREE(d_temp_storage, s, mem);
 
   bvh.numPrims = n;
-  _ALLOC(bvh.primIDs, numPrims, s, mem);
+  if (options.prims_at) {
+    bvh.primIDs = static_cast<uint32_t*>(options.prims_at(n));
+  } else {
+    _ALLOC(bvh.primIDs, numPrims, s, mem);
+  }
   impl::writePrimsAndLeafOffsets<<<cuBQL::divRoundUp(numPrims, 1024), 1024, 0, s>>>(tempNodes, bvh.primIDs,
                                                                                    sortedPrimStates, numPrims);
+  if (small_nodes > 0) {
+    detail::SmBuildSplitSmallNodes<<<cuBQL::divRoundUp(numNodes, 128), 128, 0, s>>>(buildState, tempNodes, numNodes,
+                                                                                   bvh.primIDs, boxes, centers);
+    CUBQL_CUDA_CALL(MemcpyAsync(&h, buildState, sizeof(h), cudaMemcpyDeviceToHost, s));
+    CUBQL_CUDA_CALL(StreamSynchronize(s));
+    numNodes = static_cast<int>(h.numNodes);
+  }
   bvh.numNodes = static_cast<uint32_t>(numNodes);
-  _ALLOC(bvh.nodes, numNodes, s, mem);
+  if (options.nodes_at) {
+    bvh.nodes = static_cast<cuBQL::BinaryBVH<float, 3>::node_t*>(options.nodes_at(bvh.numNodes));
+  } else {
+    _ALLOC(bvh.nodes, numNodes, s, mem);
+  }
   impl::writeNodes<<<cuBQL::divRoundUp(numNodes, 1024), 1024, 0, s>>>(bvh.nodes, tempNodes, numNodes);
+  if (centers != 0) _FREE(centers, s, mem);
   _FREE(sortedPrimStates, s, mem);
   _FREE(tempNodes, s, mem);
   _FREE(nodeStates, s, mem);

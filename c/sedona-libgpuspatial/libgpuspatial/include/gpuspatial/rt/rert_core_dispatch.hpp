@@ -39,6 +39,8 @@
 // RERT_SM_TRAVERSAL_LEAF=<n> (default 0: cuBQL's own default, 1): the builder stops splitting at n boxes.
 // RERT_SM_TRAVERSAL_BUILD=sah: cuBQL's SAH builder instead of the spatial median one.
 //   =radix / =radix32: cuBQL's Morton code builder, with keys of 64 / 32 bits.
+// RERT_SM_BUILD_IN_PLACE=1, RERT_SM_BUILD_SMALL_NODES=<n>, RERT_SM_BUILD_CENTERS=1: three ways to build the
+//   same spatial median tree with less work, each off unless set; see index/rert_sm_build.cuh.
 // RERT_SM_TRAVERSAL_BLOCK=<n> (default 128): how the refinement's kernel on the SMs is launched.  n > 0: a
 //   kernel of our own with blocks of n threads and one pair a thread (128 is what the kernels of RT-Benchmarks
 //   use).  0: with thrust::for_each (blocks of 256 threads, two pairs a thread, one after the other).
@@ -111,6 +113,10 @@ class CoreDispatch {
   unsigned block() const { return block_; }
   bool sah() const { return sah_; }
   int radix() const { return radix_; }  // 0: not the Morton code builder; else the bits of its keys
+  // Three ways to build the same tree faster, each off unless set (index/rert_sm_build.cuh)
+  bool build_in_place() const { return build_in_place_; }
+  unsigned build_small_nodes() const { return build_small_nodes_; }
+  bool build_centers() const { return build_centers_; }
 
   // One step of `rays` rays: where it runs, for the lifetime of the ticket.
   class Ticket {
@@ -198,6 +204,9 @@ class CoreDispatch {
     if (b != nullptr && std::strcmp(b, "radix") == 0) radix_ = 64;
     if (b != nullptr && std::strcmp(b, "radix32") == 0) radix_ = 32;
     stats_ = env("RERT_SM_TRAVERSAL_STATS", 0) != 0;
+    build_in_place_ = env("RERT_SM_BUILD_IN_PLACE", 0) != 0;
+    build_small_nodes_ = static_cast<unsigned>(env("RERT_SM_BUILD_SMALL_NODES", 0));
+    build_centers_ = env("RERT_SM_BUILD_CENTERS", 0) != 0;
     const char* log = std::getenv("RERT_SM_TRAVERSAL_LOG");
     if (log != nullptr && log[0] != '\0') {
       log_ = std::fopen(log, "w");
@@ -244,6 +253,8 @@ class CoreDispatch {
   bool sah_ = false, stats_ = false;
   unsigned block_ = 128;
   int radix_ = 0;
+  bool build_in_place_ = false, build_centers_ = false;
+  unsigned build_small_nodes_ = 0;
   std::mutex mutex_;
   int rt_in_ = 0, sm_in_ = 0;
   std::atomic<unsigned long long> steps_[2][kWhyCount] = {};
