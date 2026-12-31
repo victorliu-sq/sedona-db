@@ -109,7 +109,8 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
   cuBQL::BinaryBVH<float, 3> bvh;
   const auto* cubql_boxes = reinterpret_cast<const cuBQL::box3f*>(boxes);
   const int radix = CoreDispatch::Get().radix();
-  if (radix == 64) {
+  const size_t morton_from = CoreDispatch::Get().build_morton_from();
+  if (radix == 64 || (radix == 0 && !CoreDispatch::Get().sah() && morton_from > 0 && n >= morton_from)) {
     cuBQL::cuda::radixBuilder<uint64_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
   } else if (radix == 32) {
     cuBQL::cuda::radixBuilder<uint32_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
