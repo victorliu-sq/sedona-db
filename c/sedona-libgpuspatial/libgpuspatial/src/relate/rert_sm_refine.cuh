@@ -46,6 +46,7 @@
 #include "gpuspatial/relate/relate.hpp"
 #include "gpuspatial/rt/launch_parameters.cuh"
 #include "gpuspatial/rt/rert_core_dispatch.hpp"
+#include "gpuspatial/rt/rert_sm_groups.hpp"
 #include "gpuspatial/utils/helpers.cuh"
 #include "rt/shaders/polygon_polygon_relate_common.cuh"
 
@@ -126,14 +127,18 @@ void RertSmForEach(const rmm::cuda_stream_view& stream, uint32_t n, F f) {
 // all the kernel's threads at once, and fewer, down to one, with more pairs.
 // The SMs are those of the calling thread's context, asked at every launch: a context made from a green
 // context has a part of the device's SMs, and a thread may change its context between launches.
-inline uint32_t RertSmThreadsPerPair(size_t pairs, uint32_t shader_threads) {
+// group_sms > 0: the kernel goes on a stream of a group of that many SMs (RERT_SM_GROUPS), whatever the thread's
+// context is.
+inline uint32_t RertSmThreadsPerPair(size_t pairs, uint32_t shader_threads, uint32_t group_sms = 0) {
   if (pairs == 0) return shader_threads;
   int device = 0, sms = 0, threads_per_sm = 0;
   CUDA_CHECK(cudaGetDevice(&device));
   CUDA_CHECK(cudaDeviceGetAttribute(&threads_per_sm, cudaDevAttrMaxThreadsPerMultiProcessor, device));
   CUcontext context = nullptr;
   CUdevResource resource{};
-  if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && context != nullptr &&
+  if (group_sms > 0) {
+    sms = static_cast<int>(group_sms);
+  } else if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && context != nullptr &&
       cuCtxGetDevResource(context, &resource, CU_DEV_RESOURCE_TYPE_SM) == CUDA_SUCCESS &&
       resource.sm.smCount > 0) {
     sms = static_cast<int>(resource.sm.smCount);
@@ -161,8 +166,9 @@ template <typename POINT_T, typename INDEX_T>
 void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& index,
                   const LaunchParamsPolygonPointQuery<POINT_T, INDEX_T>& params) {
   const auto view = rert::SmViewOf(index);
+  rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
   RertSmForEach(
-      stream, static_cast<uint32_t>(params.query_size),
+      lease.stream(), static_cast<uint32_t>(params.query_size),
       [=] __device__(uint32_t i) {
         const auto& polygons = params.polygons;
         auto point_idx = params.query_point_ids[i];
@@ -258,8 +264,9 @@ template <typename POINT_T, typename INDEX_T>
 void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& index,
                   const LaunchParamsPointMultiPolygonQuery<POINT_T, INDEX_T>& params) {
   const auto view = rert::SmViewOf(index);
+  rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
   RertSmForEach(
-      stream, static_cast<uint32_t>(params.query_size),
+      lease.stream(), static_cast<uint32_t>(params.query_size),
       [=] __device__(uint32_t i) {
         const auto& multi_polygons = params.multi_polygons;
         auto point_idx = params.query_point_ids[i];
@@ -372,8 +379,11 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   static_assert(std::is_same_v<POINT_T, ShaderPointType>, "the shaders' point type");
   using point_t = POINT_T;
   const auto view = rert::SmViewOf(index);
+  rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
+  // the caller chose num_threads for the SMs of its context; the group may hold fewer threads at once
+  if (lease.sms() > 0) num_threads = RertSmThreadsPerPair(params.query_size, num_threads, lease.sms());
   RertSmForEach(
-      stream, static_cast<uint32_t>(params.query_size * num_threads),
+      lease.stream(), static_cast<uint32_t>(params.query_size * num_threads),
       [=] __device__(uint32_t launch_idx) {
         uint32_t pair_idx = launch_idx / num_threads;
         uint32_t thread_idx = launch_idx % num_threads;
@@ -505,8 +515,11 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   static_assert(std::is_same_v<POINT_T, ShaderPointType>, "the shaders' point type");
   using point_t = POINT_T;
   const auto view = rert::SmViewOf(index);
+  rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
+  // the caller chose num_threads for the SMs of its context; the group may hold fewer threads at once
+  if (lease.sms() > 0) num_threads = RertSmThreadsPerPair(params.query_size, num_threads, lease.sms());
   RertSmForEach(
-      stream, static_cast<uint32_t>(params.query_size * num_threads),
+      lease.stream(), static_cast<uint32_t>(params.query_size * num_threads),
       [=] __device__(uint32_t launch_idx) {
         uint32_t pair_idx = launch_idx / num_threads;
         uint32_t thread_idx = launch_idx % num_threads;

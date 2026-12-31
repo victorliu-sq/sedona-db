@@ -1,0 +1,178 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+#pragma once
+// ReRT-Mux: RERT_SM_GROUPS=<S>, two fixed groups of SMs for the ray-tracing steps that run on the SMs
+// (RERT_SM_TRAVERSAL, rt/rert_core_dispatch.hpp).
+//
+// With every step on all the SMs, a small step that is issued while large ones are on the device waits for SMs.
+// Here the SMs of the GPU are split once into two CUDA green contexts: a small group of S SMs and a large group
+// of the rest (an L4 has 58 SMs: RERT_SM_GROUPS=8 gives 50 + 8).  A step is a tree built on the SMs or a walk of
+// one; its size is its boxes or its rays.  The rule:
+//   a step of more than kSmallStepMax (100,000)   the large group
+//   a step of at most kSmallStepMax               the large group while no step of the first kind is on it,
+//                                                 else the small group
+// The rule sees the size of a step and what is running, not which query the step belongs to.  A step is not cut
+// into parts, and the groups do not change.
+//
+// How a step gets to its group: its kernels are issued on a stream of the group's green context
+// (cuGreenCtxStreamCreate).  The calling thread keeps its CUDA context and the device memory is the same.  What
+// else a query does on the device is not a step: it stays on the caller's stream and may use every SM.  A Lease
+// waits for the caller's stream first (the step's inputs were issued there) and for the group's stream when it
+// ends (what follows on the caller's stream reads the step's results).  Steps that are in a group at the same
+// time each have a stream of their own, as they have without groups.
+//
+// Unset or 0: no groups; a Lease hands back the caller's stream and waits for nothing.
+// Not for use with RERT_CUDA_CONTEXTS: the groups belong to the device's primary context.
+// RERT_SM_TRAVERSAL_LOG: the `where` of a step's line names its group: sm_large (a large step), sm_large_idle
+// (a small step on the large group), sm_small (a small step on the small group).
+#include "gpuspatial/rt/rert_core_dispatch.hpp"
+
+#include "rmm/cuda_stream_view.hpp"
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace gpuspatial {
+namespace rert {
+
+class SmGroups {
+ public:
+  static constexpr size_t kSmallStepMax = 100000;
+  enum Group { kNone = -1, kLarge = 0, kSmall = 1 };
+
+  static SmGroups& Get() {
+    static SmGroups groups;
+    return groups;
+  }
+  bool enabled() const { return small_sms_ > 0; }
+
+  // One step of n boxes or rays whose inputs were issued on `stream`: the stream its kernels go on, for the
+  // lifetime of the lease.
+  class Lease {
+   public:
+    Lease(const rmm::cuda_stream_view& stream, size_t n) : caller_(stream) {
+      auto& groups = Get();
+      if (!groups.enabled()) return;
+      stream.synchronize();
+      groups.Place(n, *this);
+    }
+    ~Lease() {
+      if (group_ == kNone) return;
+      cudaStreamSynchronize(own_);
+      Get().Return(*this);
+    }
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+    rmm::cuda_stream_view stream() const {
+      return group_ == kNone ? caller_ : rmm::cuda_stream_view(own_);
+    }
+    // the SMs of the step's group; 0 without groups (the step may use all the SMs of the thread's context)
+    uint32_t sms() const { return sms_; }
+
+   private:
+    friend class SmGroups;
+    rmm::cuda_stream_view caller_;
+    int group_ = kNone;
+    bool large_step_ = false;
+    cudaStream_t own_ = nullptr;
+    uint32_t sms_ = 0;
+  };
+
+ private:
+  SmGroups() {
+    const char* v = std::getenv("RERT_SM_GROUPS");
+    small_sms_ = v != nullptr ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 0;
+  }
+  static void Check(bool ok, const char* what) {
+    if (!ok) throw std::runtime_error(std::string("RERT_SM_GROUPS: ") + what + " failed");
+  }
+  // The two green contexts, on the first step.  The calling thread's device is the one that is split.
+  void Make() {
+    int id = 0;
+    Check(cudaGetDevice(&id) == cudaSuccess, "cudaGetDevice");
+    CUdevice device;
+    Check(cuDeviceGet(&device, id) == CUDA_SUCCESS, "cuDeviceGet");
+    CUdevResource all{};
+    Check(cuDeviceGetDevResource(device, &all, CU_DEV_RESOURCE_TYPE_SM) == CUDA_SUCCESS,
+          "cuDeviceGetDevResource (the device's SMs)");
+    Check(small_sms_ < all.sm.smCount, "a small group of fewer SMs than the device has");
+    CU_DEV_SM_RESOURCE_GROUP_PARAMS split[2] = {};
+    split[kLarge].smCount = all.sm.smCount - small_sms_;
+    split[kSmall].smCount = small_sms_;
+    split[kLarge].coscheduledSmCount = split[kSmall].coscheduledSmCount = all.sm.smCoscheduledAlignment;
+    CUdevResource part[2], rest;
+    Check(cuDevSmResourceSplit(part, 2, &all, &rest, 0, split) == CUDA_SUCCESS, "cuDevSmResourceSplit");
+    for (int g = 0; g < 2; g++) {
+      CUdevResource resources[2];
+      resources[0] = part[g];
+      Check(cuDeviceGetDevResource(device, &resources[1], CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG) ==
+                CUDA_SUCCESS,
+            "cuDeviceGetDevResource (the work queues)");
+      resources[1].wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
+      CUdevResourceDesc desc;
+      Check(cuDevResourceGenerateDesc(&desc, resources, 2) == CUDA_SUCCESS, "cuDevResourceGenerateDesc");
+      Check(cuGreenCtxCreate(&green_[g], desc, device, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS,
+            "cuGreenCtxCreate");
+      sms_[g] = part[g].sm.smCount;
+    }
+    made_ = true;
+  }
+  void Place(size_t n, Lease& lease) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!made_) Make();
+    lease.large_step_ = n > kSmallStepMax;
+    lease.group_ = lease.large_step_ || large_steps_ == 0 ? kLarge : kSmall;
+    if (lease.large_step_) large_steps_++;
+    auto& idle = idle_streams_[lease.group_];
+    if (idle.empty()) {
+      CUstream stream;
+      Check(cuGreenCtxStreamCreate(&stream, green_[lease.group_], CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS,
+            "cuGreenCtxStreamCreate");
+      lease.own_ = reinterpret_cast<cudaStream_t>(stream);
+    } else {
+      lease.own_ = idle.back();
+      idle.pop_back();
+    }
+    lease.sms_ = sms_[lease.group_];
+    CoreDispatch::StepPlace() =
+        lease.large_step_ ? "sm_large" : lease.group_ == kLarge ? "sm_large_idle" : "sm_small";
+  }
+  void Return(Lease& lease) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (lease.large_step_) large_steps_--;
+    idle_streams_[lease.group_].push_back(lease.own_);
+  }
+
+  uint32_t small_sms_ = 0;
+  std::mutex mutex_;
+  bool made_ = false;
+  CUgreenCtx green_[2] = {};
+  uint32_t sms_[2] = {};
+  int large_steps_ = 0;                        // steps of more than kSmallStepMax that are on the large group
+  std::vector<cudaStream_t> idle_streams_[2];  // streams of each group that no step is using
+};
+
+}  // namespace rert
+}  // namespace gpuspatial

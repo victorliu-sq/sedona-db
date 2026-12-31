@@ -43,6 +43,8 @@
 // at the moment this one was placed (not counting itself), unix_ms the start as wall-clock time.
 // The log is also written with RERT_SM_TRAVERSAL off, and it has one more line (why = phase) for every part of
 // a step, see Phase: step = filter_build | filter_walk | refine_boxes | refine_build | refine_walk.
+// With RERT_SM_GROUPS (rt/rert_sm_groups.hpp) the `where` of such a line on the SMs names the group the part was
+// given: sm_large | sm_large_idle | sm_small.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -79,6 +81,7 @@ class CoreDispatch {
   class Phase {
    public:
     Phase(const char* step, size_t n, bool sm) : step_(step), n_(n), sm_(sm) {
+      StepPlace() = nullptr;
       if (Get().log_ != nullptr) start_ = std::chrono::steady_clock::now();
     }
     ~Phase() { End(); }
@@ -86,7 +89,10 @@ class CoreDispatch {
     Phase& operator=(const Phase&) = delete;
     void set_n(size_t n) { n_ = n; }
     void End() {
-      if (step_ != nullptr && Get().log_ != nullptr) Get().LogLine(start_, step_, n_, sm_, "phase", 0, 0);
+      if (step_ != nullptr && Get().log_ != nullptr) {
+        const char* place = StepPlace();
+        Get().LogLine(start_, step_, n_, !sm_ ? "rt" : place != nullptr ? place : "sm", "phase", 0, 0);
+      }
       step_ = nullptr;
     }
 
@@ -96,6 +102,12 @@ class CoreDispatch {
     bool sm_;
     std::chrono::steady_clock::time_point start_;
   };
+  // RERT_SM_GROUPS (rt/rert_sm_groups.hpp): the group the calling thread's last step on the SMs was given, for
+  // the `where` of the step's log line.  A Phase clears it when it begins and reads it when it ends.
+  static const char*& StepPlace() {
+    static thread_local const char* place = nullptr;
+    return place;
+  }
   bool enabled() const { return mode_ != 0; }
   // true when steps of this kind can be sent to the SMs, so the second BVH is needed
   bool enabled(Stage stage) const { return mode_ != 0 && (stages_ & (1 << stage)) != 0; }
@@ -208,17 +220,17 @@ class CoreDispatch {
     }
   }
   void Log(const Ticket& t) {
-    LogLine(t.start_, t.stage_ == kFilter ? "filter" : "refine", t.rays_, t.sm_, WhyName(t.why_),
+    LogLine(t.start_, t.stage_ == kFilter ? "filter" : "refine", t.rays_, t.sm_ ? "sm" : "rt", WhyName(t.why_),
             t.rt_busy_, t.sm_busy_);
   }
-  void LogLine(std::chrono::steady_clock::time_point start, const char* step, size_t rays, bool sm,
+  void LogLine(std::chrono::steady_clock::time_point start, const char* step, size_t rays, const char* where,
                const char* why, int rt_busy, int sm_busy) {
     auto now = std::chrono::steady_clock::now();
     const double start_ms = std::chrono::duration<double, std::milli>(start - epoch_).count();
     std::lock_guard<std::mutex> lock(log_mutex_);
     std::fprintf(log_, "%.3f,%.3f,%s,%zu,%s,%s,%d,%d,%.3f\n", start_ms,
                  std::chrono::duration<double, std::milli>(now - start).count(), step, rays,
-                 sm ? "sm" : "rt", why, rt_busy, sm_busy, epoch_unix_ms_ + start_ms);
+                 where, why, rt_busy, sm_busy, epoch_unix_ms_ + start_ms);
   }
 
   int mode_ = 0;  // 0 RT cores only, 1 SMs only, 2 mixed

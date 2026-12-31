@@ -35,6 +35,7 @@
 #include "gpuspatial/index/rert_sm_bvh.hpp"
 #include "gpuspatial/index/rert_sm_query.cuh"
 #include "gpuspatial/rt/rert_core_dispatch.hpp"
+#include "gpuspatial/rt/rert_sm_groups.hpp"
 #include "gpuspatial/utils/array_view.hpp"
 #include "gpuspatial/utils/queue_view.hpp"
 
@@ -85,6 +86,8 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
   index.Clear(stream);
   index.n_boxes = static_cast<uint32_t>(n);
   if (n < 2) return;  // nothing to walk, see index/rert_sm_query.cuh
+  SmGroups::Lease lease(stream, n);  // RERT_SM_GROUPS: the build goes on a stream of its group of SMs
+  stream = lease.stream();
   rmm::device_uvector<cuBQL::box3f> thick(thicken ? n : 0, stream);
   if (thicken) {
     const auto* in = reinterpret_cast<const cuBQL::box3f*>(boxes);
@@ -137,6 +140,8 @@ template <typename POINT_T, typename BOX_T>
 void SmPointQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BOX_T> rects,
                   ArrayView<POINT_T> points, uint32_t* count, QueueView<uint32_t> rect_ids,
                   ArrayView<uint32_t> point_ids) {
+  SmGroups::Lease lease(stream, points.size());  // RERT_SM_GROUPS: the walk goes on a stream of its group
+  stream = lease.stream();
   const auto view = SmViewOf(index);
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
@@ -175,6 +180,8 @@ template <typename BOX_T>
 void SmBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BOX_T> rects1,
                 ArrayView<BOX_T> rects2, uint32_t* count, QueueView<uint32_t> rect1_ids,
                 ArrayView<uint32_t> rect2_ids) {
+  SmGroups::Lease lease(stream, rects2.size());  // RERT_SM_GROUPS: the walk goes on a stream of its group
+  stream = lease.stream();
   const auto view = SmViewOf(index);
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
