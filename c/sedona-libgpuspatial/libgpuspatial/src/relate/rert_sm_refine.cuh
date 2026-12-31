@@ -100,8 +100,11 @@ class RertSmRefineScope {
   std::optional<rert::CoreDispatch::Phase> walk_;
 };
 
-// RERT_SM_TRAVERSAL_BLOCK: f(i) for every i < n.  With a block size (128 unless set), one thread per i in
-// blocks of that many threads; with 0, thrust::for_each.
+// f(i) for every i < n: one thread per i, in blocks of kRertSmBlock threads (128 is what the kernels of
+// RT-Benchmarks use; thrust::for_each would launch blocks of 256 threads with two i a thread, one after the
+// other).
+constexpr unsigned kRertSmBlock = 128;
+
 template <typename F>
 __global__ void RertSmForEachKernel(uint32_t n, F f) {
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -110,14 +113,8 @@ __global__ void RertSmForEachKernel(uint32_t n, F f) {
 
 template <typename F>
 void RertSmForEach(const rmm::cuda_stream_view& stream, uint32_t n, F f) {
-  const unsigned block = rert::CoreDispatch::Get().block();
-  if (block == 0) {
-    thrust::for_each(rmm::exec_policy_nosync(stream), thrust::make_counting_iterator<uint32_t>(0),
-                     thrust::make_counting_iterator<uint32_t>(n), f);
-    return;
-  }
   if (n == 0) return;
-  RertSmForEachKernel<<<(n + block - 1) / block, block, 0, stream.value()>>>(n, f);
+  RertSmForEachKernel<<<(n + kRertSmBlock - 1) / kRertSmBlock, kRertSmBlock, 0, stream.value()>>>(n, f);
   CUDA_CHECK(cudaGetLastError());
 }
 

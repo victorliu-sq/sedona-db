@@ -28,9 +28,10 @@
 // groups, as after the launch).  Probe boxes: as in the launch, the roles are swapped, a BVH is built over the
 // probe boxes of each probe, and SmPointQuery finds for every indexed point the probe boxes that cover it (one
 // thread per indexed point; one thread per probe box would have to go through all the points a large box covers).
-// The nodes are copied into RMM buffers of the index, so they live and are freed like its other device data.
+// The nodes are in RMM buffers of the index, so they live and are freed like its other device data.
+// The builder is cuBQL's sizeAdaptiveBuilder (the revision cmake/thirdparty/get_cubql.cmake names): its Morton
+// code builder for 200,000 boxes or more, its spatial median builder for fewer.
 // Include from one .cu file only, after defining CUBQL_GPU_BUILDER_IMPLEMENTATION.
-#include "gpuspatial/index/rert_sm_build.cuh"
 #include "gpuspatial/index/rert_sm_bvh.hpp"
 #include "gpuspatial/index/rert_sm_query.cuh"
 #include "gpuspatial/rt/rert_core_dispatch.hpp"
@@ -109,32 +110,27 @@ void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* box
   cuBQL::BinaryBVH<float, 3> bvh;
   const auto* cubql_boxes = reinterpret_cast<const cuBQL::box3f*>(boxes);
   const int radix = CoreDispatch::Get().radix();
-  const size_t morton_from = CoreDispatch::Get().build_morton_from();
-  if (radix == 64 || (radix == 0 && !CoreDispatch::Get().sah() && morton_from > 0 && n >= morton_from)) {
+  if (radix == 64) {
     cuBQL::cuda::radixBuilder<uint64_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
   } else if (radix == 32) {
     cuBQL::cuda::radixBuilder<uint32_t>(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
   } else if (CoreDispatch::Get().sah()) {
     cuBQL::gpuBuilder(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value());
   } else {
-    SmBuildOptions options;
-    options.centers = CoreDispatch::Get().build_centers();
-    options.small_nodes = CoreDispatch::Get().build_small_nodes();
-    if (CoreDispatch::Get().build_in_place()) {
-      options.nodes_at = [&](size_t nodes) -> void* {
-        index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * nodes, stream);
-        return index.nodes.data();
-      };
-      options.prims_at = [&](size_t prims) -> void* {
-        index.prim_ids.resize(prims, stream);
-        return index.prim_ids.data();
-      };
-      SmBuildTree(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value(), options);
-      index.n_nodes = bvh.numNodes;
-      stream.synchronize();
-      return;  // the tree is in the index's own buffers: nothing to copy or free
-    }
-    SmBuildTree(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value(), options);
+    cuBQL::cuda::BvhStorage storage;
+    storage.nodes = [&](size_t nodes) -> void* {
+      index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * nodes, stream);
+      return index.nodes.data();
+    };
+    storage.primIDs = [&](size_t prims) -> void* {
+      index.prim_ids.resize(prims, stream);
+      return index.prim_ids.data();
+    };
+    cuBQL::cuda::sizeAdaptiveBuilder(bvh, cubql_boxes, static_cast<uint32_t>(n), config, stream.value(),
+                                     cuBQL::defaultGpuMemResource(), storage);
+    index.n_nodes = bvh.numNodes;
+    stream.synchronize();
+    return;  // the tree is in the index's own buffers: nothing to copy or free
   }
   index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * bvh.numNodes, stream);
   index.prim_ids.resize(bvh.numPrims, stream);

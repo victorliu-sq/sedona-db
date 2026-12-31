@@ -37,17 +37,8 @@
 // only the size of a step and what is running, not which query it belongs to.
 //
 // RERT_SM_TRAVERSAL_LEAF=<n> (default 0: cuBQL's own default, 1): the builder stops splitting at n boxes.
-// RERT_SM_TRAVERSAL_BUILD=sah: cuBQL's SAH builder instead of the spatial median one.
+// RERT_SM_TRAVERSAL_BUILD=sah: cuBQL's SAH builder instead of its sizeAdaptiveBuilder (index/rert_sm_index.cuh).
 //   =radix / =radix32: cuBQL's Morton code builder, with keys of 64 / 32 bits.
-// RERT_SM_BUILD_IN_PLACE=1, RERT_SM_BUILD_SMALL_NODES=<n>, RERT_SM_BUILD_CENTERS=1: three ways to build the
-//   same spatial median tree with less work, each off unless set; see index/rert_sm_build.cuh.
-// RERT_SM_BUILD_MORTON_FROM=<n> (default 200000; 0: never): a tree over at least n boxes is built by cuBQL's
-//   Morton code builder with keys of 64 bits, a smaller one by the spatial median builder.  Alone on an L4 the
-//   Morton builder takes 0.30 ms over 331 boxes (spatial median 0.09), 0.74 over 100,000 (0.68), 1.00 over
-//   300,000 (1.63) and 7.8 over 1,925,000 (20.3; OptiX 7.3), and the refinement's rays walk its tree as fast.
-// RERT_SM_TRAVERSAL_BLOCK=<n> (default 128): how the refinement's kernel on the SMs is launched.  n > 0: a
-//   kernel of our own with blocks of n threads and one pair a thread (128 is what the kernels of RT-Benchmarks
-//   use).  0: with thrust::for_each (blocks of 256 threads, two pairs a thread, one after the other).
 // RERT_SM_TRAVERSAL_STATS=1: at exit, per step, how many went where and why.
 // RERT_SM_TRAVERSAL_LOG=<file>: one line per step when it ends:
 //   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms
@@ -114,14 +105,8 @@ class CoreDispatch {
   // true when RERT_SM_TRAVERSAL_LOG is written: callers then wait for the device where a Phase ends
   bool logged() const { return log_ != nullptr; }
   int leaf() const { return leaf_; }
-  unsigned block() const { return block_; }
   bool sah() const { return sah_; }
   int radix() const { return radix_; }  // 0: not the Morton code builder; else the bits of its keys
-  // Three ways to build the same tree faster, each off unless set (index/rert_sm_build.cuh)
-  bool build_in_place() const { return build_in_place_; }
-  unsigned build_small_nodes() const { return build_small_nodes_; }
-  bool build_centers() const { return build_centers_; }
-  size_t build_morton_from() const { return build_morton_from_; }
 
   // One step of `rays` rays: where it runs, for the lifetime of the ticket.
   class Ticket {
@@ -203,16 +188,11 @@ class CoreDispatch {
     rt_slots_ = static_cast<int>(env("RERT_SM_TRAVERSAL_RT_SLOTS", 1));
     sm_slots_ = static_cast<int>(env("RERT_SM_TRAVERSAL_SM_SLOTS", 1));
     leaf_ = static_cast<int>(env("RERT_SM_TRAVERSAL_LEAF", 0));
-    block_ = static_cast<unsigned>(env("RERT_SM_TRAVERSAL_BLOCK", 128));
     const char* b = std::getenv("RERT_SM_TRAVERSAL_BUILD");
     sah_ = b != nullptr && std::strcmp(b, "sah") == 0;
     if (b != nullptr && std::strcmp(b, "radix") == 0) radix_ = 64;
     if (b != nullptr && std::strcmp(b, "radix32") == 0) radix_ = 32;
     stats_ = env("RERT_SM_TRAVERSAL_STATS", 0) != 0;
-    build_in_place_ = env("RERT_SM_BUILD_IN_PLACE", 0) != 0;
-    build_small_nodes_ = static_cast<unsigned>(env("RERT_SM_BUILD_SMALL_NODES", 0));
-    build_centers_ = env("RERT_SM_BUILD_CENTERS", 0) != 0;
-    build_morton_from_ = static_cast<size_t>(env("RERT_SM_BUILD_MORTON_FROM", 200000));
     const char* log = std::getenv("RERT_SM_TRAVERSAL_LOG");
     if (log != nullptr && log[0] != '\0') {
       log_ = std::fopen(log, "w");
@@ -257,11 +237,7 @@ class CoreDispatch {
   size_t min_rays_ = 100000;
   int rt_slots_ = 1, sm_slots_ = 1, leaf_ = 0;
   bool sah_ = false, stats_ = false;
-  unsigned block_ = 128;
   int radix_ = 0;
-  bool build_in_place_ = false, build_centers_ = false;
-  unsigned build_small_nodes_ = 0;
-  size_t build_morton_from_ = 200000;
   std::mutex mutex_;
   int rt_in_ = 0, sm_in_ = 0;
   std::atomic<unsigned long long> steps_[2][kWhyCount] = {};
