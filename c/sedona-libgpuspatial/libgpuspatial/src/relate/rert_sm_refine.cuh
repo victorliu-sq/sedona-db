@@ -118,22 +118,6 @@ void RertSmForEach(const rmm::cuda_stream_view& stream, uint32_t n, F f) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-// Whether RayCrossingCounter::countSegment(q, p1, p2) can change the counter.  countSegment returns at once
-// when the segment lies left of q; otherwise it only changes the counter when q is the segment's end p2, when
-// the segment lies on the ray's line, or when the segment crosses that line.  Told without a branch and with
-// the four coordinates of the segment read together; as nvcc (CUDA 13.5) may compile countSegment alone, they
-// are read one by one between its branches, which was measurably slower on an L4.
-template <typename POINT_T>
-__device__ __forceinline__ bool RertSmSegmentCounts(const POINT_T& q, const POINT_T& p1,
-                                                    const POINT_T& p2) {
-  const auto qx = q.x(), qy = q.y(), x1 = p1.x(), y1 = p1.y(), x2 = p2.x(), y2 = p2.y();
-  const bool right = !(fmax(x1, x2) < qx);
-  const bool on_end = (qx == x2) & (qy == y2);
-  const bool on_line = (y1 == qy) & (y2 == qy);
-  const bool crosses = ((y1 > qy) & (y2 <= qy)) | ((y2 > qy) & (y1 <= qy));
-  return right & (on_end | on_line | crosses);
-}
-
 // The point-in-polygon ray of the shaders, from (x, y) on plane z along +x for tmax, as the box it sweeps.  The
 // far end is rounded up, so the box holds the whole ray.
 // Not inlined on purpose.  Inlined, nvcc (CUDA 13.5) may compute the box's single-precision bounds again from
@@ -194,11 +178,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
                 }
                 const auto& vertex_offsets = params.aabb_vertex_offsets[aabb_id];
                 for (auto v = vertex_offsets.first; v < vertex_offsets.second; ++v) {
-                  const auto& rert_a = ring.get_point(v);
-                  const auto& rert_b = ring.get_point(v + 1);
-                  if (RertSmSegmentCounts(p, rert_a, rert_b)) {
-                    locator.countSegment(p, rert_a, rert_b);
-                  }
+                  locator.countSegment(p, ring.get_point(v), ring.get_point(v + 1));
                 }
               }
               return CUBQL_CONTINUE_TRAVERSAL;
@@ -305,11 +285,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
                   }
                   const auto& vertex_offsets = params.aabb_vertex_offsets[aabb_id];
                   for (auto v = vertex_offsets.first; v < vertex_offsets.second; ++v) {
-                    const auto& rert_a = ring.get_point(v);
-                    const auto& rert_b = ring.get_point(v + 1);
-                    if (RertSmSegmentCounts(p, rert_a, rert_b)) {
-                      locator.countSegment(p, rert_a, rert_b);
-                    }
+                    locator.countSegment(p, ring.get_point(v), ring.get_point(v + 1));
                   }
                 }
                 return CUBQL_CONTINUE_TRAVERSAL;
@@ -421,11 +397,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
                 }
                 const auto& vertex_offsets = params.aabb_vertex_offsets[aabb_id];
                 for (auto v = vertex_offsets.first; v < vertex_offsets.second; ++v) {
-                  const auto& rert_a = ring.get_point(v);
-                  const auto& rert_b = ring.get_point(v + 1);
-                  if (RertSmSegmentCounts(p, rert_a, rert_b)) {
-                    locator.countSegment(p, rert_a, rert_b);
-                  }
+                  locator.countSegment(p, ring.get_point(v), ring.get_point(v + 1));
                 }
               }
               return CUBQL_CONTINUE_TRAVERSAL;
@@ -579,11 +551,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
                   }
                   const auto& vertex_offsets = params.aabb_vertex_offsets[aabb_id];
                   for (auto v = vertex_offsets.first; v < vertex_offsets.second; ++v) {
-                    const auto& rert_a = ring.get_point(v);
-                    const auto& rert_b = ring.get_point(v + 1);
-                    if (RertSmSegmentCounts(p, rert_a, rert_b)) {
-                      locator.countSegment(p, rert_a, rert_b);
-                    }
+                    locator.countSegment(p, ring.get_point(v), ring.get_point(v + 1));
                   }
                 }
                 return CUBQL_CONTINUE_TRAVERSAL;
