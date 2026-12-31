@@ -115,6 +115,7 @@ void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:wkb_to_gpu");
   RertMemoryLedgerScope rert_ledger("refiner.push_build", build_array->length);  // ReRT-Mux: a = build geometries
+  rert::CoreDispatch::Section rert_section("refiner.push_build", rert_join_, build_array->length);  // ReRT-Mux
   auto stream = rmm::cuda_stream_default;
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
@@ -131,6 +132,7 @@ void RTSpatialRefiner::FinishBuilding() {
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:wkb_to_gpu");
   RertMemoryLedgerScope rert_ledger("refiner.finish_building");  // ReRT-Mux
+  rert::CoreDispatch::Section rert_section("refiner.finish_building", rert_join_);  // ReRT-Mux
   auto stream = rmm::cuda_stream_default;
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
@@ -168,6 +170,9 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
   std::optional<Instrument::Range> rert_range;
   rert_range.emplace("rert:wkb_to_gpu");
   RertMemoryLedgerScope rert_ledger("refiner.refine", len);  // ReRT-Mux: a = candidate pairs
+  rert::CoreDispatch::Section rert_section("refiner.refine", rert_join_, len);  // ReRT-Mux
+  std::optional<rert::CoreDispatch::Section> rert_section_step;                 // ReRT-Mux: its three parts
+  rert_section_step.emplace("refiner.refine.load", rert_join_, len);
   // ReRT-Mux: the three steps of a refinement, one after the other (the same as the stage markers)
   std::optional<RertMemoryLedgerScope> rert_step;
   rert_step.emplace("refiner.refine.load");
@@ -240,6 +245,8 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
 
   rert_range.emplace("rert:refine");
   rert_step.emplace("refiner.refine.evaluate");  // ReRT-Mux
+  rert_section_step.reset();
+  rert_section_step.emplace("refiner.refine.evaluate", rert_join_, len);  // ReRT-Mux
   rert_stats.emplace("refine.evaluate", ctx.cuda_stream.value());  // ReRT-Mux
 #ifdef GPUSPATIAL_PROFILING
   sw.start();
@@ -275,6 +282,8 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
 #endif
   rert_range.emplace("rert:copy_result");
   rert_step.emplace("refiner.refine.copy_result");  // ReRT-Mux
+  rert_section_step.reset();
+  rert_section_step.emplace("refiner.refine.copy_result", rert_join_, len);  // ReRT-Mux
   rert_stats.emplace("refine.copy_result", ctx.cuda_stream.value());  // ReRT-Mux
   d_probe_indices.resize(new_size, ctx.cuda_stream);
 
@@ -313,6 +322,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
   if (len == 0) return 0;
   rert::LaunchGate::OrdinaryScope rert_gate;  // ReRT-Mux: RERT_LAUNCH_GATE
   RertMemoryLedgerScope rert_ledger("refiner.refine_pipelined", len);  // ReRT-Mux: a = candidate pairs
+  rert::CoreDispatch::Section rert_section("refiner.refine_pipelined", rert_join_, len);  // ReRT-Mux
   auto main_stream = rert_stream();
 
   rmm::device_uvector<uint32_t> d_build_indices(len, main_stream);

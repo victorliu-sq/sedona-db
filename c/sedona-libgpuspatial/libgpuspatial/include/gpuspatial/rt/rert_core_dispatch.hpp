@@ -38,15 +38,22 @@
 //
 // RERT_SM_TRAVERSAL_STATS=1: at exit, per step, how many went where and why.
 // RERT_SM_TRAVERSAL_LOG=<file>: one line per step when it ends:
-//   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms
+//   start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms,join,thread
 // start_ms from the first step of the process, rt_busy / sm_busy the counted steps on the RT cores / on the SMs
 // at the moment this one was placed (not counting itself), unix_ms the start as wall-clock time.
 // The log is also written with RERT_SM_TRAVERSAL off, and it has one more line (why = phase) for every part of
 // a step, see Phase: step = filter_build | filter_walk | refine_boxes | refine_build | refine_walk.
 // With RERT_SM_GROUPS (rt/rert_sm_groups.hpp) the `where` of such a line on the SMs names the group the part was
 // given: sm_large | sm_large_idle | sm_small.
+// One more kind of line (why = section, where = lib) for every call of a join into this library and for the
+// parts of a refinement, see Section: step = index.push_build | index.finish_building | index.decode_point_wkb |
+// index.probe | refiner.push_build | refiner.finish_building | refiner.refine | refiner.refine.load |
+// refiner.refine.evaluate | refiner.refine.copy_result | refiner.refine_pipelined.  join: the join the line's
+// thread was working for (a number per index, from 1; 0: none), thread: a number per thread, from 1.  With these
+// a join's time is the sum of three parts on the clock: in a step, elsewhere in the library, outside it.
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -102,6 +109,48 @@ class CoreDispatch {
     bool sm_;
     std::chrono::steady_clock::time_point start_;
   };
+  // RERT_SM_TRAVERSAL_LOG: a call of a join into the library, or a part of one; a line when it ends, and the
+  // lines of the calling thread in between carry the join.  n: what the call was given (boxes, geometries, pairs).
+  class Section {
+   public:
+    Section(const char* what, uint64_t join, size_t n = 0) : what_(what), n_(n), outer_(ThreadJoin()) {
+      ThreadJoin() = join;
+      if (Get().log_ != nullptr) start_ = std::chrono::steady_clock::now();
+    }
+    ~Section() {
+      if (Get().log_ != nullptr) Get().LogLine(start_, what_, n_, "lib", "section", 0, 0);
+      ThreadJoin() = outer_;
+    }
+    Section(const Section&) = delete;
+    Section& operator=(const Section&) = delete;
+
+   private:
+    const char* what_;
+    size_t n_;
+    uint64_t outer_;
+    std::chrono::steady_clock::time_point start_;
+  };
+  // The join the calling thread is working for (0: none), for the log.
+  static uint64_t& ThreadJoin() {
+    static thread_local uint64_t join = 0;
+    return join;
+  }
+  // A join's number, for the log.  An index takes a new one when it is made; the refiner of the same join is made
+  // next by the same thread (gpu_spatial_index_builder.rs) and takes the last one its thread made.
+  static uint64_t NewJoin() {
+    static std::atomic<uint64_t> joins{0};
+    return LastJoinOfThread() = ++joins;
+  }
+  static uint64_t& LastJoinOfThread() {
+    static thread_local uint64_t join = 0;
+    return join;
+  }
+  // RERT_SM_GROUPS (rt/rert_sm_groups.hpp): a line (why = wait, step = large_wait) for a large step that waited
+  // for its turn on the large group, from `start` to now; n its boxes or rays, ahead: the large steps then on
+  // the group.  The wait is also inside the step's own line.
+  void LogWait(std::chrono::steady_clock::time_point start, size_t n, int ahead) {
+    if (log_ != nullptr) LogLine(start, "large_wait", n, "sm_large", "wait", 0, ahead);
+  }
   // RERT_SM_GROUPS (rt/rert_sm_groups.hpp): the group the calling thread's last step on the SMs was given, for
   // the `where` of the step's log line.  A Phase clears it when it begins and reads it when it ends.
   static const char*& StepPlace() {
@@ -198,7 +247,7 @@ class CoreDispatch {
     if (log != nullptr && log[0] != '\0') {
       log_ = std::fopen(log, "w");
       if (log_ != nullptr) {
-        std::fprintf(log_, "start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms\n");
+        std::fprintf(log_, "start_ms,held_ms,step,rays,where,why,rt_busy,sm_busy,unix_ms,join,thread\n");
       }
       epoch_ = std::chrono::steady_clock::now();
       epoch_unix_ms_ = std::chrono::duration<double, std::milli>(
@@ -228,9 +277,12 @@ class CoreDispatch {
     auto now = std::chrono::steady_clock::now();
     const double start_ms = std::chrono::duration<double, std::milli>(start - epoch_).count();
     std::lock_guard<std::mutex> lock(log_mutex_);
-    std::fprintf(log_, "%.3f,%.3f,%s,%zu,%s,%s,%d,%d,%.3f\n", start_ms,
+    static std::atomic<unsigned> threads{0};
+    static thread_local unsigned thread = ++threads;
+    std::fprintf(log_, "%.3f,%.3f,%s,%zu,%s,%s,%d,%d,%.3f,%llu,%u\n", start_ms,
                  std::chrono::duration<double, std::milli>(now - start).count(), step, rays,
-                 where, why, rt_busy, sm_busy, epoch_unix_ms_ + start_ms);
+                 where, why, rt_busy, sm_busy, epoch_unix_ms_ + start_ms,
+                 static_cast<unsigned long long>(ThreadJoin()), thread);
   }
 
   int mode_ = 0;  // 0 RT cores only, 1 SMs only, 2 mixed

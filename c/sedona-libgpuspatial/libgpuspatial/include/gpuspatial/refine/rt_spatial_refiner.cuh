@@ -28,6 +28,7 @@
 #include "geoarrow/geoarrow_type.h"
 #include "nanoarrow/nanoarrow.h"
 
+#include "gpuspatial/rt/rert_core_dispatch.hpp"       // ReRT-Mux
 #include "gpuspatial/rt/rert_shared_device_data.hpp"  // ReRT-Mux
 #include "rmm/cuda_stream_pool.hpp"
 #include "rmm/cuda_stream_view.hpp"
@@ -117,6 +118,8 @@ class RTSpatialRefiner : public SpatialRefiner {
   dev_geometries_t build_geometries_;
   // ReRT-Mux: the refinement BVH of build_geometries_, kept between calls (rert_refine_bvh.hpp); null: off
   std::unique_ptr<RertRefineBvh<index_t>> rert_refine_bvh_;
+  // ReRT-Mux: this refiner's join, for RERT_SM_TRAVERSAL_LOG: that of the index its thread made just before
+  uint64_t rert_join_ = rert::CoreDispatch::LastJoinOfThread();
 #ifdef GPUSPATIAL_PROFILING
   double push_build_ms_ = 0.0f;
   double finish_building_ms_ = 0.0f;

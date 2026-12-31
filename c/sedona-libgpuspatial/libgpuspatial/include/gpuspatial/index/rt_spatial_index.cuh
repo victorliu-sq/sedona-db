@@ -21,6 +21,7 @@
 #include "gpuspatial/rt/rt_engine.hpp"
 #include "gpuspatial/utils/queue.hpp"
 
+#include "gpuspatial/rt/rert_core_dispatch.hpp"       // ReRT-Mux
 #include "gpuspatial/rt/rert_shared_device_data.hpp"  // ReRT-Mux
 #include "rmm/cuda_stream_pool.hpp"
 #include "rmm/cuda_stream_view.hpp"
@@ -114,6 +115,7 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
   OptixTraversableHandle handle_;
   // ReRT-Mux: RERT_SM_TRAVERSAL, a second BVH over rects_ for the SMs; null: off, or the index is over points
   std::shared_ptr<rert::SmIndex> rert_sm_;
+  uint64_t rert_join_ = rert::CoreDispatch::NewJoin();  // ReRT-Mux: this index's join, for RERT_SM_TRAVERSAL_LOG
 #ifdef GPUSPATIAL_PROFILING
   double push_build_ms_ = 0.0f;
   double finish_building_ms_ = 0.0f;

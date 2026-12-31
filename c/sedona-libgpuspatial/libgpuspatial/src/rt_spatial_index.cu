@@ -303,6 +303,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::PushBuild(const box_t* rects, uint32_t n_r
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:build_index");
   RertMemoryLedgerScope rert_ledger("index.push_build", n_rects);  // ReRT-Mux: a = build boxes
+  rert::CoreDispatch::Section rert_section("index.push_build", rert_join_, n_rects);  // ReRT-Mux
   auto stream = rmm::cuda_stream_default;
   auto prev_size = rects_.size();
 
@@ -324,6 +325,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:build_index");
   RertMemoryLedgerScope rert_ledger("index.finish_building");  // ReRT-Mux
+  rert::CoreDispatch::Section rert_section("index.finish_building", rert_join_);  // ReRT-Mux
   auto stream = rmm::cuda_stream_default;
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
@@ -396,6 +398,7 @@ bool RTSpatialIndex<SCALAR_T, N_DIM>::RertProbePointWkb(
   {
     Instrument::Range rert_range("rert:decode_point_wkb");
     RertMemoryLedgerScope rert_ledger("index.decode_point_wkb", n_runs);
+    rert::CoreDispatch::Section rert_section("index.decode_point_wkb", rert_join_, n_runs);
     if (!RertDecodePointWkb<SCALAR_T, N_DIM>(stream, runs, run_points, n_runs, points)) {
       return false;
     }
@@ -421,6 +424,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
   // ReRT-Mux: stage marker for the end-to-end time breakdown (NVTX range, a no-op without GPUSPATIAL_MARKERS or GPUSPATIAL_PROFILING)
   Instrument::Range rert_range("rert:filter");
   RertMemoryLedgerScope rert_ledger("index.probe", n_rects);  // ReRT-Mux: a = probe boxes
+  rert::CoreDispatch::Section rert_section("index.probe", rert_join_, n_rects);  // ReRT-Mux
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
 #endif
