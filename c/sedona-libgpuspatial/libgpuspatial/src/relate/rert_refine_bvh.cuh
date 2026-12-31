@@ -23,6 +23,7 @@
 #include "gpuspatial/mem/memory_manager.hpp"
 #include "gpuspatial/relate/relate_engine.cuh"
 #include "gpuspatial/relate/rert_refine_bvh.hpp"
+#include "gpuspatial/rt/rert_core_dispatch.hpp"
 #include "gpuspatial/rt/rert_optix_contexts.hpp"
 #include "gpuspatial/utils/array_view.hpp"
 
@@ -72,11 +73,16 @@ RertRefineBvh<INDEX_T>* RelateEngine<POINT_T, INDEX_T>::RertSharedRefineBVH(
     return nullptr;
   }
   rert::OptixHomeScope rert_home;  // RERT_OPTIX_CONTEXTS: every context copies this BVH
+  // RERT_SM_TRAVERSAL: the same boxes as a BVH for the SMs, next to the OptiX one
+  rert_sm_target_ =
+      rert::CoreDispatch::Get().enabled(rert::CoreDispatch::kRefine) ? &shared->sm : nullptr;
+  rert_sm_only_ = false;
   shared->handle = BuildBVH(stream, multi_polys, ArrayView<INDEX_T>(ids),
                             config_.segs_per_aabb, shared->bvh_buffer,
                             shared->aabb_multi_poly_ids, shared->aabb_part_ids,
                             shared->aabb_ring_ids, shared->aabb_vertex_offsets,
                             shared->uniq_part_begins);
+  rert_sm_target_ = nullptr;
   shared->uniq_ids = std::move(ids);
   if (shared->handle != 0) rt_engine_->RertForgetHandle(shared->handle);
   // the other partitions trace it from streams of their own

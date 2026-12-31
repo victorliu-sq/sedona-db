@@ -264,6 +264,13 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
                       return aabb;
                     });
 
+  // ReRT-Mux: RERT_SM_TRAVERSAL, the same boxes as a BVH for the SMs (relate_engine.cuh)
+  if (rert_sm_target_ != nullptr) {
+    static_assert(sizeof(OptixAabb) == 6 * sizeof(float), "min x, y, z, max x, y, z");
+    rert::SmBuildBoxes(*rert_sm_target_, stream, reinterpret_cast<const float*>(aabbs.data()),
+                       num_aabbs);
+    if (rert_sm_only_) return 1;
+  }
   assert(rt_engine_ != nullptr);
   return rt_engine_->BuildAccelCustom(stream.value(), ArrayView<OptixAabb>(aabbs), buffer,
                                       config_.bvh_fast_build, config_.bvh_compact);
@@ -405,6 +412,13 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
                       if (rert_one_plane) aabb.minZ = aabb.maxZ = p_part_begins[seq_id];  // ReRT-Mux
                       return aabb;
                     });
+  // ReRT-Mux: RERT_SM_TRAVERSAL, the same boxes as a BVH for the SMs (relate_engine.cuh)
+  if (rert_sm_target_ != nullptr) {
+    static_assert(sizeof(OptixAabb) == 6 * sizeof(float), "min x, y, z, max x, y, z");
+    rert::SmBuildBoxes(*rert_sm_target_, stream, reinterpret_cast<const float*>(aabbs.data()),
+                       num_aabbs);
+    if (rert_sm_only_) return 1;
+  }
   assert(rt_engine_ != nullptr);
 
   return rt_engine_->BuildAccelCustom(stream.value(), ArrayView<OptixAabb>(aabbs), buffer,

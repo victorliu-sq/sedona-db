@@ -17,7 +17,7 @@
 #pragma once
 // ReRT-Mux: RERT_SM_TRAVERSAL (rt/rert_core_dispatch.hpp), the spatial index's coarse filter on the SMs.
 //
-// A second BVH over the index's boxes, built on the device with cuBQL (a binary BVH, github.com/ingowald/cuBQL),
+// A second BVH over the index's boxes, built on the device with cuBQL (a binary BVH, index/rert_sm_bvh.hpp),
 // and two ordinary CUDA kernels that walk it and write the same result pairs, into the same queue, as the OptiX
 // shaders rt/shaders/point_query.cu and box_query_forward.cu + box_query_backward.cu:
 //   SmPointQuery  for every probe point, the boxes that cover it
@@ -25,6 +25,8 @@
 //                 find together; no BVH over the probe boxes is needed)
 // The nodes are copied into RMM buffers of the index, so they live and are freed like its other device data.
 // Include from one .cu file only, after defining CUBQL_GPU_BUILDER_IMPLEMENTATION.
+#include "gpuspatial/index/rert_sm_bvh.hpp"
+#include "gpuspatial/index/rert_sm_query.cuh"
 #include "gpuspatial/rt/rert_core_dispatch.hpp"
 #include "gpuspatial/utils/array_view.hpp"
 #include "gpuspatial/utils/queue_view.hpp"
@@ -36,7 +38,6 @@
 
 #include <cuBQL/bvh.h>
 #include <cuBQL/builder/cuda.h>
-#include <cuBQL/traversal/fixedBoxQuery.h>
 
 #include <type_traits>
 
@@ -46,28 +47,6 @@
 
 namespace gpuspatial {
 namespace rert {
-
-struct SmIndex {
-  rmm::device_buffer nodes{0, rmm::cuda_stream_default};
-  rmm::device_uvector<uint32_t> prim_ids{0, rmm::cuda_stream_default};
-  uint32_t n_nodes = 0;
-  bool built() const { return n_nodes > 0; }
-  void Clear(rmm::cuda_stream_view stream) {
-    nodes.resize(0, stream);
-    nodes.shrink_to_fit(stream);
-    prim_ids.resize(0, stream);
-    prim_ids.shrink_to_fit(stream);
-    n_nodes = 0;
-  }
-  cuBQL::BinaryBVH<float, 3> View() const {
-    cuBQL::BinaryBVH<float, 3> bvh;
-    bvh.nodes = static_cast<cuBQL::BinaryBVH<float, 3>::node_t*>(const_cast<void*>(nodes.data()));
-    bvh.numNodes = n_nodes;
-    bvh.primIDs = const_cast<uint32_t*>(prim_ids.data());
-    bvh.numPrims = static_cast<uint32_t>(prim_ids.size());
-    return bvh;
-  }
-};
 
 namespace detail {
 // A box of the index as a cuBQL box (z = 0 in two dimensions); an invalid box is given inverted bounds, which
@@ -91,17 +70,17 @@ __host__ __device__ inline cuBQL::box3f SmBox(const BOX_T& b) {
 }
 }  // namespace detail
 
-template <typename BOX_T>
-void SmBuild(SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BOX_T> rects) {
+// See index/rert_sm_bvh.hpp.  Not inline: this header goes into one .cu file only.
+void SmBuildBoxes(SmIndex& index, rmm::cuda_stream_view stream, const float* boxes, size_t n) {
+  static_assert(sizeof(cuBQL::box3f) == 6 * sizeof(float), "a cuBQL box3f is six floats");
   index.Clear(stream);
-  if (rects.size() == 0) return;
-  rmm::device_uvector<cuBQL::box3f> boxes(rects.size(), stream);
-  thrust::transform(rmm::exec_policy_nosync(stream), rects.begin(), rects.end(), boxes.begin(),
-                    [] __device__(const BOX_T& b) -> cuBQL::box3f { return detail::SmBox(b); });
+  index.n_boxes = static_cast<uint32_t>(n);
+  if (n < 2) return;  // nothing to walk, see index/rert_sm_query.cuh
   cuBQL::BuildConfig config(CoreDispatch::Get().leaf());
   if (CoreDispatch::Get().sah()) config.enableSAH();
   cuBQL::BinaryBVH<float, 3> bvh;
-  cuBQL::gpuBuilder(bvh, boxes.data(), static_cast<uint32_t>(boxes.size()), config, stream.value());
+  cuBQL::gpuBuilder(bvh, reinterpret_cast<const cuBQL::box3f*>(boxes), static_cast<uint32_t>(n),
+                    config, stream.value());
   index.nodes.resize(sizeof(cuBQL::BinaryBVH<float, 3>::node_t) * bvh.numNodes, stream);
   index.prim_ids.resize(bvh.numPrims, stream);
   cudaMemcpyAsync(index.nodes.data(), bvh.nodes, index.nodes.size(), cudaMemcpyDeviceToDevice,
@@ -113,12 +92,20 @@ void SmBuild(SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BOX_T> rect
   cuBQL::cuda::free(bvh, stream.value());
 }
 
+template <typename BOX_T>
+void SmBuild(SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BOX_T> rects) {
+  rmm::device_uvector<cuBQL::box3f> boxes(rects.size(), stream);
+  thrust::transform(rmm::exec_policy_nosync(stream), rects.begin(), rects.end(), boxes.begin(),
+                    [] __device__(const BOX_T& b) -> cuBQL::box3f { return detail::SmBox(b); });
+  SmBuildBoxes(index, stream, reinterpret_cast<const float*>(boxes.data()), boxes.size());
+}
+
 // count != nullptr: only count the pairs.  Else append (box, point) to rect_ids / point_ids.
 template <typename POINT_T, typename BOX_T>
 void SmPointQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BOX_T> rects,
                   ArrayView<POINT_T> points, uint32_t* count, QueueView<uint32_t> rect_ids,
                   ArrayView<uint32_t> point_ids) {
-  const auto bvh = index.View();
+  const auto view = SmViewOf(index);
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
       thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(points.size())),
@@ -146,7 +133,7 @@ void SmPointQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<
           }
           return CUBQL_CONTINUE_TRAVERSAL;
         };
-        cuBQL::fixedBoxQuery::forEachLeaf(leaf, bvh, q);
+        SmForEachLeaf(view, q, leaf);
         if (found > 0) atomicAdd(count, found);
       });
 }
@@ -156,7 +143,7 @@ template <typename BOX_T>
 void SmBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BOX_T> rects1,
                 ArrayView<BOX_T> rects2, uint32_t* count, QueueView<uint32_t> rect1_ids,
                 ArrayView<uint32_t> rect2_ids) {
-  const auto bvh = index.View();
+  const auto view = SmViewOf(index);
   thrust::for_each(
       rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
       thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(rects2.size())),
@@ -179,7 +166,7 @@ void SmBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BO
           }
           return CUBQL_CONTINUE_TRAVERSAL;
         };
-        cuBQL::fixedBoxQuery::forEachLeaf(leaf, bvh, q);
+        SmForEachLeaf(view, q, leaf);
         if (found > 0) atomicAdd(count, found);
       });
 }

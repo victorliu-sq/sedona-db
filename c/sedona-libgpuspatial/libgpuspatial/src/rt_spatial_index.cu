@@ -360,7 +360,8 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
   }
   stream.sync();
   // ReRT-Mux: RERT_SM_TRAVERSAL, the same boxes as a BVH for the SMs
-  if (rert::CoreDispatch::Get().enabled() && !indexing_points_ && rects_.size() > 0) {
+  if (rert::CoreDispatch::Get().enabled(rert::CoreDispatch::kFilter) && !indexing_points_ &&
+      rects_.size() > 0) {
     rert_sm_ = std::make_shared<rert::SmIndex>();
     rert::SmBuild(*rert_sm_, stream, ArrayView<box_t>(rects_));
   }
@@ -441,8 +442,9 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
 
   // ReRT-Mux: RERT_SM_TRAVERSAL, the RT cores or the SMs for this filter
   std::optional<rert::CoreDispatch::Ticket> rert_ticket;
-  if (rert_sm_ != nullptr) {
-    rert_ticket.emplace(rert_points != nullptr ? rert_points->size() : n_rects);
+  if (rert::CoreDispatch::Get().enabled()) {
+    rert_ticket.emplace(rert_points != nullptr ? rert_points->size() : n_rects,
+                        rert::CoreDispatch::kFilter, rert_sm_ != nullptr);
     ctx.rert_sm = rert_ticket->sm();
   }
   if (probe_points) {

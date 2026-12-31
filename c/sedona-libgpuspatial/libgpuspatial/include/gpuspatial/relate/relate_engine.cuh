@@ -17,6 +17,7 @@
 #pragma once
 #include "gpuspatial/loader/device_geometries.hpp"
 #include "gpuspatial/relate/predicate.hpp"
+#include "gpuspatial/index/rert_sm_bvh.hpp"  // ReRT-Mux
 #include "gpuspatial/relate/rert_refine_bvh.hpp"
 #include "gpuspatial/rt/rt_engine.hpp"
 
@@ -236,5 +237,9 @@ class RelateEngine {
   const DeviceGeometries<POINT_T, INDEX_T>* geoms1_ = nullptr;
   const RTEngine* rt_engine_ = nullptr;
   RertRefineBvh<INDEX_T>* rert_refine_bvh_ = nullptr;  // ReRT-Mux
+  // ReRT-Mux: RERT_SM_TRAVERSAL.  Set around a BuildBVH call: the boxes also go into this BVH for the SMs
+  // (index/rert_sm_bvh.hpp), and with rert_sm_only_ the OptiX BVH is not built (BuildBVH returns 1).
+  rert::SmIndex* rert_sm_target_ = nullptr;
+  bool rert_sm_only_ = false;
 };
 }  // namespace gpuspatial

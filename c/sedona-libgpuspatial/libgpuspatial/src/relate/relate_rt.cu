@@ -23,6 +23,7 @@
 #include "gpuspatial/utils/logger.hpp"
 #include "relate/relate_predicate.cuh"
 #include "relate/rert_refine_bvh.cuh"
+#include "relate/rert_sm_refine.cuh"  // ReRT-Mux: RERT_SM_TRAVERSAL
 #include "relate/rert_split_refine.cuh"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
 
@@ -219,10 +220,16 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     rmm::device_uvector<INDEX_T> aabb_poly_ids(0, stream), aabb_ring_ids(0, stream);
     rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>> aabb_vertex_offsets(0, stream);
 
+    // ReRT-Mux: RERT_SM_TRAVERSAL, this batch on the RT cores or on the SMs (relate/rert_sm_refine.cuh)
+    rert::SmIndex rert_sm;
+    detail::RertSmRefineScope rert_scope(stream, ids_size_batch);
+    rert_sm_target_ = rert_scope.sm() ? &rert_sm : nullptr;
+    rert_sm_only_ = rert_scope.sm();
     // aabb id -> vertex begin[polygon] + ith point in this polygon
     auto handle = BuildBVH(stream, poly_array, ArrayView<INDEX_T>(uniq_poly_ids),
                            config_.segs_per_aabb, bvh_buffer, aabb_poly_ids,
                            aabb_ring_ids, aabb_vertex_offsets);
+    rert_sm_target_ = nullptr;  // ReRT-Mux
 
     params_t params;
 
@@ -245,6 +252,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params); else  // ReRT-Mux
     rt_engine_->Render(
         stream, GetPolygonPointQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), 1, 1},
@@ -379,11 +387,18 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>> aabb_vertex_offsets(0, stream);
     rmm::device_uvector<INDEX_T> uniq_part_begins(0, stream);
 
-    // ReRT-Mux: the shared BVH, or one built from this batch's candidates
-    auto handle = rert_shared ? rt_engine_->RertHandleInSlot(rert_shared->handle, rert_shared->bvh_buffer) :
+    // ReRT-Mux: RERT_SM_TRAVERSAL, this batch on the RT cores or on the SMs (relate/rert_sm_refine.cuh)
+    rert::SmIndex rert_sm;
+    detail::RertSmRefineScope rert_scope(stream, ids_size_batch);
+    rert_sm_target_ = rert_scope.sm() ? &rert_sm : nullptr;
+    rert_sm_only_ = rert_scope.sm();
+    // ReRT-Mux: the shared BVH (on the SMs it needs no handle), or one built from this batch's candidates
+    auto handle = rert_shared ? (rert_scope.sm() ? OptixTraversableHandle(1) :
+        rt_engine_->RertHandleInSlot(rert_shared->handle, rert_shared->bvh_buffer)) :
         BuildBVH(stream, multi_poly_array, ArrayView<INDEX_T>(uniq_multi_poly_ids),
                  config_.segs_per_aabb, bvh_buffer, aabb_multi_poly_ids, aabb_part_ids,
                  aabb_ring_ids, aabb_vertex_offsets, uniq_part_begins);
+    rert_sm_target_ = nullptr;  // ReRT-Mux
 
     rert_stats.emplace("eval.launch", stream.value());  // ReRT-Mux
     params_t params;
@@ -419,6 +434,8 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    // ReRT-Mux: RERT_SM_TRAVERSAL, on the SMs
+    if (rert_scope.sm()) detail::RertSmRefine(stream, rert_shared ? rert_shared->sm : rert_sm, params); else
     // ReRT-Mux: with RERT_SPLIT_REFINE, traversal in the launch and the segment tests in a CUDA kernel
     if (!detail::RertSplitRefine(stream, *rt_engine_,
                                  GetMultiPolygonPointQueryShaderId<POINT_T>(), params,
@@ -969,9 +986,15 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     rmm::device_uvector<INDEX_T> aabb_poly_ids(0, stream), aabb_ring_ids(0, stream);
     rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>> aabb_vertex_offsets(0, stream);
 
+    // ReRT-Mux: RERT_SM_TRAVERSAL, this batch on the RT cores or on the SMs (relate/rert_sm_refine.cuh)
+    rert::SmIndex rert_sm;
+    detail::RertSmRefineScope rert_scope(stream, ids_size_batch);
+    rert_sm_target_ = rert_scope.sm() ? &rert_sm : nullptr;
+    rert_sm_only_ = rert_scope.sm();
     auto handle = BuildBVH(stream, bvh_poly_array, ArrayView<INDEX_T>(uniq_bvh_ids),
                            config_.segs_per_aabb, bvh_buffer, aabb_poly_ids,
                            aabb_ring_ids, aabb_vertex_offsets);
+    rert_sm_target_ = nullptr;  // ReRT-Mux
 
     params_t params;
     params.probe_polygons = probe_poly_array;
@@ -997,6 +1020,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params, THREADS_PER_PAIR); else  // ReRT-Mux
     rt_engine_->Render(
         stream, GetPolygonPolygonQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), THREADS_PER_PAIR, 1},
@@ -1094,10 +1118,16 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>> aabb_vertex_offsets(0, stream);
     rmm::device_uvector<INDEX_T> uniq_part_begins(0, stream);
 
+    // ReRT-Mux: RERT_SM_TRAVERSAL, this batch on the RT cores or on the SMs (relate/rert_sm_refine.cuh)
+    rert::SmIndex rert_sm;
+    detail::RertSmRefineScope rert_scope(stream, ids_size_batch);
+    rert_sm_target_ = rert_scope.sm() ? &rert_sm : nullptr;
+    rert_sm_only_ = rert_scope.sm();
     auto handle =
         BuildBVH(stream, bvh_multi_poly_array, ArrayView<INDEX_T>(uniq_bvh_ids),
                  config_.segs_per_aabb, bvh_buffer, aabb_multi_poly_ids, aabb_part_ids,
                  aabb_ring_ids, aabb_vertex_offsets, uniq_part_begins);
+    rert_sm_target_ = nullptr;  // ReRT-Mux
 
     params_t params;
     params.probe_polygons = probe_poly_array;
@@ -1125,6 +1155,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
     CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params_t),
                                cudaMemcpyHostToDevice, stream.value()));
 
+    if (rert_scope.sm()) detail::RertSmRefine(stream, rert_sm, params, THREADS_PER_PAIR); else  // ReRT-Mux
     rt_engine_->Render(
         stream, GetMultiPolygonPolygonQueryShaderId<POINT_T>(),
         dim3{static_cast<unsigned int>(ids_size_batch), THREADS_PER_PAIR, 1},

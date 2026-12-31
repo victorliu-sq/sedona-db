@@ -28,6 +28,7 @@
 // Covers point x multi-polygon refinement with the multi-polygons on the build side.  Everything else takes the
 // original path, and so does a build side whose BVH would not fit (see RelateEngine::RertSharedRefineBVH).
 
+#include "gpuspatial/index/rert_sm_bvh.hpp"
 #include "gpuspatial/rt/rt_engine.hpp"
 
 #include "rmm/cuda_stream_view.hpp"
@@ -72,6 +73,9 @@ struct RertRefineBvh {
   rmm::device_uvector<INDEX_T> aabb_ring_ids{0, rmm::cuda_stream_default};
   rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>> aabb_vertex_offsets{
       0, rmm::cuda_stream_default};
+  // RERT_SM_TRAVERSAL: the same boxes as a BVH for the SMs; built with the other one when refinements can go
+  // to the SMs, empty otherwise
+  rert::SmIndex sm;
 
   // The build side changed: drop the BVH.
   void Reset() {
@@ -86,6 +90,7 @@ struct RertRefineBvh {
     aabb_part_ids = rmm::device_uvector<INDEX_T>(0, stream);
     aabb_ring_ids = rmm::device_uvector<INDEX_T>(0, stream);
     aabb_vertex_offsets = rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>>(0, stream);
+    sm.Clear(stream);
   }
 };
 
