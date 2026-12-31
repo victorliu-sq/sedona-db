@@ -433,10 +433,9 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
               pair_idx, local_im,
               [&](const float3& dir, float tmin, float tmax, uint32_t v_idx, double t_cur,
                   uint32_t& bb_flags, double& t_next, double& t_collinear_end) {
-                const cuBQL::ray_t<float> ray(
-                    cuBQL::vec3f(static_cast<float>(v1.x()), static_cast<float>(v1.y()),
-                                 plane),
-                    cuBQL::vec3f(dir.x, dir.y, dir.z), tmin, tmax);
+                const rert::SmRay ray =
+                    rert::SmRayOf(static_cast<float>(v1.x()), static_cast<float>(v1.y()), plane, dir.x,
+                                  dir.y, dir.z, tmin, tmax);
                 const auto& pv1 = probe_verts[v_idx];
                 const auto& pv2 = probe_verts[v_idx + 1];
                 uint32_t flags = bb_flags & SEG_FLAGS_MASK;
@@ -619,10 +618,9 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
                       seg_max_y < part_min_y || seg_min_y > part_max_y) {
                     continue;
                   }
-                  const cuBQL::ray_t<float> ray(
-                      cuBQL::vec3f(static_cast<float>(v1.x()), static_cast<float>(v1.y()),
-                                   static_cast<float>(part_z_begin + part)),
-                      cuBQL::vec3f(dir.x, dir.y, dir.z), tmin, tmax);
+                  const rert::SmRay ray = rert::SmRayOf(
+                      static_cast<float>(v1.x()), static_cast<float>(v1.y()),
+                      static_cast<float>(part_z_begin + part), dir.x, dir.y, dir.z, tmin, tmax);
                   auto prim = [&](uint32_t aabb_id) -> int {
                     if (params.aabb_multi_poly_ids[aabb_id] != bvh_mp_idx ||
                         params.aabb_part_ids[aabb_id] != part) {
