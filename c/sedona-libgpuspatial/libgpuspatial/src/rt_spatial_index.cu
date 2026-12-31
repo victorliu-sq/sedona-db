@@ -316,7 +316,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::PushBuild(const box_t* rects, uint32_t n_r
   rects_.resize(rects_.size() + n_rects, stream);
   CUDA_CHECK(cudaMemcpyAsync(rects_.data() + prev_size, rects, sizeof(box_t) * n_rects,
                              cudaMemcpyHostToDevice, stream.get()));
-  stream.synchronize();  // ReRT-Mux: the next call may be on another stream
+  stream.sync();  // ReRT-Mux: the next call may be on another stream
 #ifdef GPUSPATIAL_PROFILING
   stream.sync();
   push_build_ms_ += sw.stop();

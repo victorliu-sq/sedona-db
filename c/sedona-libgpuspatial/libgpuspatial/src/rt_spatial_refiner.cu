@@ -111,7 +111,7 @@ void RTSpatialRefiner::Clear() {
   wkb_loader_->Clear(stream);
   build_geometries_.Clear(stream);
   if (rert_refine_bvh_) rert_refine_bvh_->Reset();  // ReRT-Mux
-  stream.synchronize();  // ReRT-Mux: the next call may be on another stream
+  stream.sync();  // ReRT-Mux: the next call may be on another stream
 }
 
 void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
@@ -125,7 +125,7 @@ void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
   Stopwatch sw(true);
 #endif
   wkb_loader_->Parse(stream, build_array, 0, build_array->length);
-  stream.synchronize();  // ReRT-Mux: the next call may be on another stream
+  stream.sync();  // ReRT-Mux: the next call may be on another stream
 #ifdef GPUSPATIAL_PROFILING
   stream.sync();
   push_build_ms_ += sw.stop();
