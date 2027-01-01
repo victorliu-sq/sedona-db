@@ -202,6 +202,7 @@ __device__ __noinline__ cuBQL::box3f RertSmRayBox(float x, float y, float z, flo
 }
 
 #include "relate/rert_sm_refine_counts.cuh"  // RERT_SM_REFINE_COUNTS, a diagnosis
+#include "relate/rert_sm_refine_one_walk.cuh"  // RERT_SM_REFINE_ONE_WALK, a trial
 
 // point x polygon
 template <typename POINT_T, typename INDEX_T>
@@ -308,6 +309,10 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   if (const char* counts = RertSmRefineCountsPath()) RertSmRefineCounts(stream, index, params, counts);
   const auto view = rert::SmViewOf(index);
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
+  if (RertSmRefineOneWalk()) {  // a trial: RERT_SM_REFINE_ONE_WALK
+    RertSmRefineOneWalkLaunch(lease.stream(), view, params);
+    return;
+  }
   auto pair =
       [=] __device__(uint32_t i) {
         const auto& multi_polygons = params.multi_polygons;

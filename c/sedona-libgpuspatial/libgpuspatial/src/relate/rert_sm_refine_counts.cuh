@@ -81,7 +81,7 @@ void RertSmRefineCounts(const rmm::cuda_stream_view& stream, const rert::SmIndex
   const size_t n = params.query_size;
   if (n == 0) return;
   const auto view = rert::SmViewOf(index);
-  enum { kParts, kWalks, kSteps, kBoxes, kOwnBoxes, kSegments, kKinds };
+  enum { kParts, kWalks, kSteps, kBoxes, kOwnBoxes, kSegments, kOneSteps, kOneBoxes, kKinds };
   rmm::device_uvector<uint32_t> counts(n * kKinds, stream);
   uint32_t* out = counts.data();
   RertSmForEach(
@@ -95,12 +95,27 @@ void RertSmRefineCounts(const rmm::cuda_stream_view& stream, const rert::SmIndex
             thrust::distance(params.uniq_multi_polygon_ids.begin(), it);
         const auto& multi_polygon = params.multi_polygons[multi_polygon_idx];
         uint32_t walks = 0, steps = 0, boxes = 0, own_boxes = 0, segments = 0;
+        uint32_t one_steps = 0, one_boxes = 0;
 
         auto handle_point = [&](const POINT_T& p) {
           if (p.empty()) return;
           const auto& mbr = multi_polygon.get_mbr();
           auto width = mbr.get_max().x() - mbr.get_min().x();
           float tmax = next_float_from_double(width, 1, 2);
+          {
+            // what RERT_SM_REFINE_ONE_WALK would do: one walk with a box over the planes of all the parts
+            const uint32_t plane0 = params.uniq_part_begins[reordered_multi_polygon_idx];
+            cuBQL::box3f all = RertSmRayBox(static_cast<float>(p.x()), static_cast<float>(p.y()),
+                                            static_cast<float>(plane0), tmax);
+            all.upper.z = static_cast<float>(plane0 + multi_polygon.num_polygons() - 1);
+            auto collect = [&](const uint32_t* leaf_boxes, size_t count) -> int {
+              for (size_t k = 0; k < count; k++) {
+                one_boxes += params.aabb_multi_poly_ids[leaf_boxes[k]] == multi_polygon_idx;
+              }
+              return CUBQL_CONTINUE_TRAVERSAL;
+            };
+            RertSmCountedForEachLeaf(view, all, collect, one_steps);
+          }
           for (uint32_t part = 0; part < multi_polygon.num_polygons(); part++) {
             auto polygon = multi_polygon.get_polygon(part);
             if (polygon.empty()) continue;
@@ -166,6 +181,8 @@ void RertSmRefineCounts(const rmm::cuda_stream_view& stream, const rert::SmIndex
         out[i * kKinds + kBoxes] = boxes;
         out[i * kKinds + kOwnBoxes] = own_boxes;
         out[i * kKinds + kSegments] = segments;
+        out[i * kKinds + kOneSteps] = one_steps;
+        out[i * kKinds + kOneBoxes] = one_boxes;
       });
   std::vector<uint32_t> host(n * kKinds);
   std::vector<INDEX_T> ids(n);
@@ -181,7 +198,7 @@ void RertSmRefineCounts(const rmm::cuda_stream_view& stream, const rert::SmIndex
     return uint64_t(host[i * kKinds + kSteps]) + host[i * kKinds + kSegments];
   };
   uint64_t total[kKinds] = {0}, most[kKinds] = {0};
-  uint64_t cost_total = 0, cost_max = 0, several_parts = 0, distinct = 0;
+  uint64_t cost_total = 0, cost_max = 0, several_parts = 0, distinct = 0, over16 = 0, over64 = 0;
   std::vector<uint64_t> costs(n);
   for (size_t i = 0; i < n; i++) {
     for (int k = 0; k < kKinds; k++) {
@@ -193,6 +210,8 @@ void RertSmRefineCounts(const rmm::cuda_stream_view& stream, const rert::SmIndex
     cost_max = std::max(cost_max, costs[i]);
     several_parts += host[i * kKinds + kParts] > 1;
     distinct += i == 0 || ids[i] != ids[i - 1];
+    over16 += host[i * kKinds + kOneBoxes] > 16;
+    over64 += host[i * kKinds + kOneBoxes] > 64;
   }
   // how much of the threads' time is work, if a group of threads is held until its slowest pair is done:
   // the pairs' cost over (threads of a group x the largest cost in the group), for a warp and for a block
@@ -224,7 +243,9 @@ void RertSmRefineCounts(const rmm::cuda_stream_view& stream, const rert::SmIndex
                "leaves %.1f, of them its own %.1f, segments %.1f (most %llu) | steps per walk %.1f | cost "
                "(steps + segments) per pair: mean %.1f, median %llu, 90%% %llu, 99%% %llu, most %llu; the "
                "costliest 1%% of the pairs are %.1f%% of the cost, the costliest 10%% are %.1f%% | work while "
-               "held: warp %.1f%%, block %.1f%%\n",
+               "held: warp %.1f%%, block %.1f%% | with one walk per pair: steps %.1f (most %llu), boxes of the "
+               "multi-polygon reached %.2f (most %llu; more than 16 in %.3f%% of the pairs, more than 64 in "
+               "%.3f%%)\n",
                n, (unsigned long long)distinct, view.n_boxes, double(total[kParts]) / n,
                (unsigned long long)most[kParts], 100.0 * several_parts / n, double(total[kWalks]) / n,
                (unsigned long long)most[kWalks], double(total[kSteps]) / n,
@@ -234,6 +255,8 @@ void RertSmRefineCounts(const rmm::cuda_stream_view& stream, const rert::SmIndex
                (unsigned long long)sorted[n / 2], (unsigned long long)sorted[size_t(n * 0.9)],
                (unsigned long long)sorted[size_t(n * 0.99)], (unsigned long long)cost_max, top_share(0.01),
                top_share(0.1), held_warp == 0 ? 0.0 : 100.0 * cost_total / held_warp,
-               held_block == 0 ? 0.0 : 100.0 * cost_total / held_block);
+               held_block == 0 ? 0.0 : 100.0 * cost_total / held_block, double(total[kOneSteps]) / n,
+               (unsigned long long)most[kOneSteps], double(total[kOneBoxes]) / n,
+               (unsigned long long)most[kOneBoxes], 100.0 * over16 / n, 100.0 * over64 / n);
   std::fclose(file);
 }
