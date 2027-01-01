@@ -159,15 +159,50 @@ impl Placement {
         }
     }
 
+    /// A join that was told the index is in the cache of `context` did not find it there (RertJoinTicket::missed):
+    /// its promise ends, and the cache of the context no longer counts as holding the build side.
+    pub(super) fn missed(&mut self, key: &RertBuildKey, context: usize) {
+        self.forget_promise(key, context);
+        self.evicted(key, context);
+    }
+
+    /// Whether the cache of `context` holds the build side (with one copy for all contexts: any cache).
+    pub(super) fn is_resident(&self, key: &RertBuildKey, context: usize) -> bool {
+        self.resident.get(key).is_some_and(|holders| {
+            !holders.is_empty() && (super::shared_device_data() || holders.contains(&context))
+        })
+    }
+
+    /// Whether a join is building the build side in `context` (with one copy for all contexts: in any).
+    pub(super) fn is_building(&self, key: &RertBuildKey, context: usize) -> bool {
+        self.building.get(key).is_some_and(|contexts| {
+            !contexts.is_empty() && (super::shared_device_data() || contexts.contains(&context))
+        })
+    }
+
+    /// A running join is told that the index is in the cache of `context` after all (another join built it).
+    pub(super) fn promise(&mut self, key: &RertBuildKey, context: usize) {
+        self.promised.entry(*key).or_default().push(context);
+    }
+
+    /// A running join builds the index in `context` after all: the joins to come wait for it.
+    pub(super) fn rebuilds(&mut self, key: &RertBuildKey, context: usize) {
+        self.building.entry(*key).or_default().push(context);
+    }
+
     /// `found`: the join was admitted with `finds` (its promise ends here).
     pub(super) fn finished(&mut self, key: &RertBuildKey, context: usize, found: bool) {
         self.running[context] = self.running[context].saturating_sub(1);
         self.forget_building(key, context);
         if found {
-            if let Some(contexts) = self.promised.get_mut(key) {
-                if let Some(at) = contexts.iter().position(|c| *c == context) {
-                    contexts.remove(at);
-                }
+            self.forget_promise(key, context);
+        }
+    }
+
+    fn forget_promise(&mut self, key: &RertBuildKey, context: usize) {
+        if let Some(contexts) = self.promised.get_mut(key) {
+            if let Some(at) = contexts.iter().position(|c| *c == context) {
+                contexts.remove(at);
             }
         }
     }

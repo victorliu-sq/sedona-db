@@ -42,7 +42,9 @@
 //! behind (in the caches), ms it waited for admission, ms from admission to its end, the join's number.  The last
 //! three columns are the reclaim's: the pieces of cached data dropped to let the join in, the megabytes that gave
 //! back, and the ms it took.  `left_pool_mb` (RERT_DEVICE_POOL, libgpuspatial mem/rert_device_pool.hpp): megabytes
-//! the join still held in the pool of working memory when it ended; they should be 0.
+//! the join still held in the pool of working memory when it ended; they should be 0.  `missed`: 1 for a join
+//! that was told its index is in the cache, did not find it, and came back to the scheduler before it built
+//! (RertJoinTicket::missed); what it waited there is in the waited columns.
 //! RERT_SCHEDULER_MAX_WAIT_MS (20000 unless set): a join that has waited this long is let in whatever the budget
 //! says, so that joins which wait for each other's memory do not wait for ever.
 
@@ -152,7 +154,7 @@ static GLOBAL: LazyLock<Option<RertScheduler>> = LazyLock::new(|| {
         let mut file = File::create(format!("{dir}/scheduler_joins.csv")).ok()?;
         writeln!(
             file,
-            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join,waited_build_ms,waited_memory_ms,waited_turn_ms,kept_mb,reserved_mb,limit_mb,running,reclaimed,reclaimed_mb,reclaim_ms,left_pool_mb"
+            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join,waited_build_ms,waited_memory_ms,waited_turn_ms,kept_mb,reserved_mb,limit_mb,running,reclaimed,reclaimed_mb,reclaim_ms,left_pool_mb,missed"
         )
         .ok()?;
         Some(Mutex::new(file))
@@ -265,6 +267,7 @@ impl RertScheduler {
             build_bytes: request.build_bytes,
             recurring,
             promised: !builds && recurring,
+            missed: false,
             estimate,
             built: AtomicBool::new(builds),
             waited,
@@ -288,6 +291,8 @@ pub(crate) struct RertJoinTicket {
     recurring: bool,
     /// the join was told its index is in the cache of its context (placement.rs, `promised`)
     promised: bool,
+    /// the join did not find the index it was told is there, and came back to the scheduler (`missed`)
+    missed: bool,
     estimate: u64,
     waited_for: [u64; 3],
     reclaimed: (u32, u64, u64),
@@ -316,6 +321,80 @@ impl RertJoinTicket {
     /// index (reclaim.rs).  None: a build side no other join can have.
     pub(crate) fn placed(&self) -> Option<(RertBuildKey, usize)> {
         self.recurring.then_some((self.build_key, self.context))
+    }
+
+    /// The join looked for its index in the cache of its context and it is not there.  Only a join that was told
+    /// the index is there needs this: it was admitted with the little memory a join needs that finds its index,
+    /// and the build it now faces takes far more (for a large build side, gigabytes).  So it comes back to the
+    /// scheduler before it builds:
+    /// * if another join is building the index in this context, it waits for that join and then looks again
+    ///   (returns true);
+    /// * otherwise it waits until the memory of a build fits, with the caches giving way as in `admit`, reserves
+    ///   it, and builds (returns false).  The joins that come after it wait for its build.
+    ///
+    /// Why an index can be missing although the scheduler had it down as there: the cache holds one entry per
+    /// build side and per the settings of the join, and the scheduler knows a build side by its table alone.
+    pub(crate) fn missed(&mut self) -> bool {
+        if !self.promised {
+            return false;
+        }
+        let scheduler = self.scheduler;
+        let (key, context) = (self.build_key, self.context);
+        let request = RertJoinRequest {
+            build_key: key,
+            build_bytes: self.build_bytes,
+            build_rows: key.0,
+            recurring: true,
+        };
+        let came = Instant::now();
+        let mut state = scheduler.state.lock();
+        state.placement.missed(&key, context);
+        self.promised = false;
+        self.missed = true;
+        // what was reserved for finding the index; what the join needs now is reserved below
+        state.budget.release(self.estimate);
+        self.estimate = 0;
+        let look_again = loop {
+            let looked = Instant::now();
+            if state.placement.is_resident(&key, context) {
+                // another join built it meanwhile
+                self.estimate = state.estimate.of(&request, false);
+                state.placement.promise(&key, context);
+                self.promised = true;
+                break true;
+            }
+            let building = state.placement.is_building(&key, context);
+            if !building {
+                let estimate = state.estimate.of(&request, true);
+                let overdue = came.elapsed() >= scheduler.max_wait;
+                let running = state.placement.running_joins();
+                let ready = state.budget.fits(estimate, running);
+                if !ready && !overdue {
+                    let kept = state.budget.account().0;
+                    let dropped = reclaim::make_room(&mut *state, &request, estimate);
+                    if dropped > 0 {
+                        self.reclaimed.0 += dropped;
+                        self.reclaimed.1 += kept.saturating_sub(state.budget.account().0);
+                        self.reclaimed.2 += looked.elapsed().as_millis() as u64;
+                        continue;
+                    }
+                }
+                if ready || overdue {
+                    self.estimate = estimate;
+                    state.placement.rebuilds(&key, context);
+                    break false;
+                }
+            }
+            scheduler
+                .changed
+                .wait_for(&mut state, Duration::from_millis(50));
+            // waited for another join's build, or for memory
+            self.waited_for[if building { 0 } else { 1 }] += looked.elapsed().as_millis() as u64;
+        };
+        state.budget.reserve(self.estimate);
+        drop(state);
+        self.waited += came.elapsed();
+        look_again
     }
 
     /// The join found its index in the cache of its context.
@@ -359,7 +438,7 @@ impl Drop for RertJoinTicket {
             let mb = |bytes: u64| bytes as f64 / 1048576.0;
             let _ = writeln!(
                 record.lock(),
-                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.0},{:.0},{:.0},{},{},{:.0},{},{:.1}",
+                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.0},{:.0},{:.0},{},{},{:.0},{},{:.1},{}",
                 (self.admitted - self.scheduler.started).as_millis(),
                 self.context,
                 mb(self.build_bytes as u64),
@@ -380,7 +459,8 @@ impl Drop for RertJoinTicket {
                 self.reclaimed.0,
                 mb(self.reclaimed.1),
                 self.reclaimed.2,
-                mb(left_in_pool)
+                mb(left_in_pool),
+                self.missed as u8
             );
         }
     }

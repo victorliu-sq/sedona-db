@@ -160,7 +160,7 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         }
         // ReRT-Mux: RERT_CUDA_CONTEXTS, the CUDA context this join's GPU work runs in (rert_cuda_context.rs)
         // ReRT-Mux: RERT_SCHEDULER, admission of this join (rert_scheduler); it may wait here
-        let rert_ticket = crate::rert_scheduler::RertScheduler::global().map(|scheduler| {
+        let mut rert_ticket = crate::rert_scheduler::RertScheduler::global().map(|scheduler| {
             scheduler.admit(crate::rert_scheduler::RertJoinRequest::of(
                 &self.indexed_batches,
             ))
@@ -194,9 +194,19 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         } else {
             None
         };
-        if let Some((index, refiner, data_id_to_batch_pos)) =
-            rert_build_side.as_ref().and_then(|side| side.lookup())
-        {
+        let mut rert_found = rert_build_side.as_ref().and_then(|side| side.lookup());
+        // ReRT-Mux: RERT_SCHEDULER, a join that was told its index is in the cache and does not find it goes back
+        // to the scheduler before it builds (RertJoinTicket::missed); true: another join has built it, look again
+        while rert_found.is_none() {
+            let (Some(ticket), Some(side)) = (rert_ticket.as_mut(), rert_build_side.as_ref()) else {
+                break;
+            };
+            if !ticket.missed() {
+                break;
+            }
+            rert_found = side.lookup();
+        }
+        if let Some((index, refiner, data_id_to_batch_pos)) = rert_found {
             let visited_build_side = self.build_visited_bitmaps()?;
             if let Some(ticket) = &rert_ticket {
                 ticket.found_index();

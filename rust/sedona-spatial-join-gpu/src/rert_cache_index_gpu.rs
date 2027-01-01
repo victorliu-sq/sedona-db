@@ -38,7 +38,7 @@ use crate::rert_cache_index::view_parts;
 use crate::rert_scheduler::RertBuildKey;
 
 /// Built sides kept at most per CUDA context (RERT_CUDA_CONTEXTS: a build side is kept once in every context
-/// that a query used it in); the oldest goes first.
+/// that a query used it in); the oldest goes first.  Not with RERT_SCHEDULER (see `store`).
 const MAX_ENTRIES: usize = 4;
 
 /// (address of the WKB bytes, their length)
@@ -179,7 +179,13 @@ impl BuildSide {
             .map(|(data_id, id)| (id, data_id as u32))
             .collect();
         let mut cache = CACHE.lock();
-        if cache.len() >= MAX_ENTRIES * sedona_libgpuspatial::rert_cuda_contexts() {
+        // ReRT-Mux: with RERT_SCHEDULER what the entries hold on the device is the scheduler's to give and take:
+        // its reclaim drops the entry used least recently when a join needs the memory, and it knows of every
+        // entry it drops.  This count would push out the entry stored first, whatever its size and however
+        // recently used, without the scheduler knowing.
+        if crate::rert_scheduler::RertScheduler::global().is_none()
+            && cache.len() >= MAX_ENTRIES * sedona_libgpuspatial::rert_cuda_contexts()
+        {
             cache.remove(0);
         }
         cache.push(Entry {
