@@ -239,7 +239,7 @@ impl RertScheduler {
         state.budget.reserve(estimate);
         state
             .placement
-            .admitted(&request.build_key, context, builds && recurring);
+            .admitted(&request.build_key, context, builds && recurring, !builds && recurring);
         let join = state.next_join;
         state.next_join += 1;
         drop(state);
@@ -264,6 +264,7 @@ impl RertScheduler {
             build_key: request.build_key,
             build_bytes: request.build_bytes,
             recurring,
+            promised: !builds && recurring,
             estimate,
             built: AtomicBool::new(builds),
             waited,
@@ -285,6 +286,8 @@ pub(crate) struct RertJoinTicket {
     build_key: RertBuildKey,
     build_bytes: usize,
     recurring: bool,
+    /// the join was told its index is in the cache of its context (placement.rs, `promised`)
+    promised: bool,
     estimate: u64,
     waited_for: [u64; 3],
     reclaimed: (u32, u64, u64),
@@ -346,7 +349,9 @@ impl Drop for RertJoinTicket {
         let built = self.built.load(Ordering::Relaxed);
         let mut state = self.scheduler.state.lock();
         state.budget.release(self.estimate);
-        state.placement.finished(&self.build_key, self.context);
+        state
+            .placement
+            .finished(&self.build_key, self.context, self.promised);
         state.estimate.learn(&self.build_key, built, peak);
         drop(state);
         self.scheduler.changed.notify_all();

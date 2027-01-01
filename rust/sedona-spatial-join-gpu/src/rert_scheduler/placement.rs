@@ -44,6 +44,10 @@ pub(super) struct Placement {
     /// build sides whose index a join built and the cache did not keep (the cache cannot tell their geometries
     /// apart, e.g. the same geometry in two rows): every join builds its own, so none waits for another's
     unkept: HashSet<RertBuildKey>,
+    /// build side -> the context of every running join that was told its index is in the cache there (one entry
+    /// per join).  Such a join may not have taken the index out of the cache yet, so nothing holds the index but
+    /// this promise: the reclaim leaves it alone (reclaim.rs).
+    promised: HashMap<RertBuildKey, Vec<usize>>,
     heavy_bytes: usize,
     heavy_copies: usize,
 }
@@ -55,6 +59,7 @@ impl Placement {
             resident: HashMap::new(),
             building: HashMap::new(),
             unkept: HashSet::new(),
+            promised: HashMap::new(),
             heavy_bytes: (super::env_number("RERT_SCHEDULER_HEAVY_MB", 16) as usize) << 20,
             heavy_copies: (super::env_number("RERT_SCHEDULER_HEAVY_COPIES", 2) as usize).max(1),
         }
@@ -107,11 +112,23 @@ impl Placement {
         }
     }
 
-    pub(super) fn admitted(&mut self, key: &RertBuildKey, context: usize, builds: bool) {
+    /// `builds`: the join builds the index that the cache will keep; `finds`: it was told the index is there.
+    pub(super) fn admitted(&mut self, key: &RertBuildKey, context: usize, builds: bool, finds: bool) {
         self.running[context] += 1;
         if builds {
             self.building.entry(*key).or_default().push(context);
         }
+        if finds {
+            self.promised.entry(*key).or_default().push(context);
+        }
+    }
+
+    /// Whether a running join was told that the index of the build side is in the cache of `context`.
+    pub(super) fn promised(&self, key: &RertBuildKey, context: usize) -> bool {
+        self.promised.get(key).is_some_and(|contexts| {
+            // one copy for all contexts: a join of any context counts
+            !contexts.is_empty() && (super::shared_device_data() || contexts.contains(&context))
+        })
     }
 
     /// The join in `context` has its index: `resident` says whether the cache of the context holds it now.
@@ -142,9 +159,17 @@ impl Placement {
         }
     }
 
-    pub(super) fn finished(&mut self, key: &RertBuildKey, context: usize) {
+    /// `found`: the join was admitted with `finds` (its promise ends here).
+    pub(super) fn finished(&mut self, key: &RertBuildKey, context: usize, found: bool) {
         self.running[context] = self.running[context].saturating_sub(1);
         self.forget_building(key, context);
+        if found {
+            if let Some(contexts) = self.promised.get_mut(key) {
+                if let Some(at) = contexts.iter().position(|c| *c == context) {
+                    contexts.remove(at);
+                }
+            }
+        }
     }
 
     fn forget_building(&mut self, key: &RertBuildKey, context: usize) {

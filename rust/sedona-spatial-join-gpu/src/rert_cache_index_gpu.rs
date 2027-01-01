@@ -195,12 +195,12 @@ impl BuildSide {
 }
 
 /// RERT_SCHEDULER reclaim (rert_scheduler/reclaim.rs): when the least recently used entry that no join holds was
-/// last used.  The entries of the build side `spare` are left alone.
-pub(crate) fn oldest_idle(spare: &RertBuildKey) -> Option<u64> {
+/// last used.  The entries that `spare` (build side, CUDA context) says to leave alone are not looked at.
+pub(crate) fn oldest_idle(spare: impl Fn(&RertBuildKey, usize) -> bool) -> Option<u64> {
     let cache = CACHE.lock();
     cache
         .iter()
-        .filter(|e| e.idle() && e.placed.map(|(key, _)| key) != Some(*spare))
+        .filter(|e| e.idle() && !e.placed.is_some_and(|(key, context)| spare(&key, context)))
         .map(|e| e.used)
         .min()
 }
@@ -208,13 +208,15 @@ pub(crate) fn oldest_idle(spare: &RertBuildKey) -> Option<u64> {
 /// RERT_SCHEDULER reclaim: drops that entry, and with it the device memory of its index and its refiner.  Returns
 /// what the scheduler knows it by; None: there is no such entry.
 #[allow(clippy::type_complexity)]
-pub(crate) fn drop_oldest_idle(spare: &RertBuildKey) -> Option<Option<(RertBuildKey, usize)>> {
+pub(crate) fn drop_oldest_idle(
+    spare: impl Fn(&RertBuildKey, usize) -> bool,
+) -> Option<Option<(RertBuildKey, usize)>> {
     let entry = {
         let mut cache = CACHE.lock();
         let at = cache
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.idle() && e.placed.map(|(key, _)| key) != Some(*spare))
+            .filter(|(_, e)| e.idle() && !e.placed.is_some_and(|(key, context)| spare(&key, context)))
             .min_by_key(|(_, e)| e.used)
             .map(|(at, _)| at)?;
         cache.remove(at)

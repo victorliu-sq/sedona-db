@@ -27,12 +27,19 @@
 //!   refine/rert_probe_geometries_cache.hpp).
 //! * The piece that was used least recently goes first.  The two caches stamp their entries with one clock
 //!   (sedona_libgpuspatial::rert_cache_clock), so "least recently" holds across them.
-//! * A piece that a running join holds is not dropped, and neither is the index of the join that asks.
+//! * A piece that a running join holds is not dropped, and neither is the index of the join that asks, nor an
+//!   index that a running join was told is there (placement.rs, `promised`): that join may not have taken it out
+//!   of the cache yet, and if it were gone the join would build it again in memory nobody reserved for it.
 //! * Nothing is dropped for a join that would not fit even with the caches empty: it waits for other joins.
 //! * No size of a piece is needed: the device memory is counted as it is returned, so after every piece the budget
 //!   says whether the join fits now.
 
-use super::{RertJoinRequest, State};
+use super::{RertBuildKey, RertJoinRequest, State};
+
+/// Whether the reclaim leaves the index of build side `key` in `context` alone.
+fn spared(state: &State, request: &RertJoinRequest, key: &RertBuildKey, context: usize) -> bool {
+    *key == request.build_key || state.placement.promised(key, context)
+}
 
 /// Drops cached data until a join of `estimate` bytes fits or nothing is left to drop.  Returns the pieces
 /// dropped.  The caller holds the scheduler's state, so no join is admitted meanwhile.
@@ -46,7 +53,8 @@ pub(super) fn make_room(state: &mut State, request: &RertJoinRequest, estimate: 
         if state.budget.fits(estimate, running) {
             break;
         }
-        let index = crate::rert_cache_index_gpu::oldest_idle(&request.build_key);
+        let index =
+            crate::rert_cache_index_gpu::oldest_idle(|key, context| spared(state, request, key, context));
         let probe = sedona_libgpuspatial::rert_probe_cache_oldest();
         let index_first = match (index, probe) {
             (Some(index), Some(probe)) => index < probe,
@@ -55,7 +63,10 @@ pub(super) fn make_room(state: &mut State, request: &RertJoinRequest, estimate: 
             (None, None) => break,
         };
         if index_first {
-            match crate::rert_cache_index_gpu::drop_oldest_idle(&request.build_key) {
+            let dropped = crate::rert_cache_index_gpu::drop_oldest_idle(|key, context| {
+                spared(state, request, key, context)
+            });
+            match dropped {
                 Some(Some((key, context))) => state.placement.evicted(&key, context),
                 Some(None) => {}
                 // a join took it since we looked (the cache is not locked in between): look again
