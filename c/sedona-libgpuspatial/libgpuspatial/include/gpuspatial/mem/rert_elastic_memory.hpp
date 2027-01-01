@@ -29,9 +29,11 @@
 // join is its estimate the next time, and the bytes that no running join holds are what the caches keep.
 //
 // RERT_DEVICE_POOL=<MB> (rert_device_pool.hpp): the blocks a join works in come from one pool of the process instead of
-// the driver.  They are counted here all the same ("elastic bytes" are then the bytes taken from the pool or from
-// the driver).  What is kept from one query to the next still comes from the driver: the thread that makes it says
-// so (KeptMemory), and a join's count of the pool bytes it still holds when it ends says whether that was said
+// the driver.  The pool is set aside for them when the library starts, so it is outside this account: the elastic
+// bytes, a join's peak and what the elastic bytes can add up to are all about the device memory that is NOT the
+// pool (what is kept from one query to the next, and the blocks the pool had no place for).  The pool bytes are
+// counted apart, in all and per join.  What is kept still comes from the driver: the thread that makes it says so
+// (KeptMemory), and a join's count of the pool bytes it still holds when it ends says whether that was said
 // everywhere (it should be 0).
 //
 // RERT_DEVICE_ELASTIC_WAIT_MS=<ms>: a cudaMalloc that fails waits for memory to be returned and tries again, for
@@ -89,7 +91,7 @@ class ElasticMemory {
   /// What the elastic bytes can add up to now: device_free() less what has been taken from the device since
   /// then outside this account (the OptiX pipelines and the driver's own memory of every CUDA context)
   size_t device_free_for_joins() const {
-    const size_t free = device_free_, outside = outside_;
+    const size_t free = device_free_, outside = outside_ + pool_bytes_;  // the pool is set aside
     return free > outside ? free - outside : 0;
   }
   /// Whether it is time to look at the device's free memory again (at most every 20 ms)
@@ -101,8 +103,8 @@ class ElasticMemory {
   }
   /// The device says `free_now` bytes are free
   void Observe(size_t free_now) {
-    // taken from the device by this account: the whole pool, and the blocks that did not come from it
-    const size_t free = device_free_, used = in_use_ - pool_in_use_ + pool_bytes_;
+    // taken from the device by this process: the whole pool, and the elastic bytes
+    const size_t free = device_free_, used = in_use_ + pool_bytes_;
     outside_ = free > used + free_now ? free - used - free_now : 0;
   }
   size_t in_use() const { return in_use_; }
@@ -136,11 +138,14 @@ class ElasticMemory {
     const uint64_t join = ThreadJoin();
     std::lock_guard<std::mutex> lock(mutex_);
     blocks_[p] = Block{join, from_pool};
-    in_use_ += bytes;
-    if (from_pool) pool_in_use_ += bytes;
     auto it = joins_.find(join);
+    if (from_pool) {  // counted apart
+      pool_in_use_ += bytes;
+      if (it != joins_.end()) it->second.pool_in_use += bytes;
+      return;
+    }
+    in_use_ += bytes;
     if (it != joins_.end()) {
-      if (from_pool) it->second.pool_in_use += bytes;
       it->second.in_use += bytes;
       if (it->second.in_use > it->second.peak) it->second.peak = it->second.in_use;
       running_ += bytes;
@@ -159,14 +164,17 @@ class ElasticMemory {
       if (block == blocks_.end()) return kNot;
       from_pool = block->second.from_pool;
       auto it = joins_.find(block->second.join);
-      if (it != joins_.end()) {
-        it->second.in_use -= bytes;
-        if (from_pool) it->second.pool_in_use -= bytes;
-        running_ -= bytes;
+      if (from_pool) {
+        pool_in_use_ -= bytes;
+        if (it != joins_.end()) it->second.pool_in_use -= bytes;
+      } else {
+        in_use_ -= bytes;
+        if (it != joins_.end()) {
+          it->second.in_use -= bytes;
+          running_ -= bytes;
+        }
       }
       blocks_.erase(block);
-      in_use_ -= bytes;
-      if (from_pool) pool_in_use_ -= bytes;
       if (bytes < direct_bytes_) small_direct_--;
     }
     returned_.notify_all();
