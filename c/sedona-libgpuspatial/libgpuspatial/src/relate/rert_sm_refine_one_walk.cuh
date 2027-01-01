@@ -36,19 +36,23 @@
 //
 // Included by relate/rert_sm_refine.cuh, inside namespace gpuspatial::detail.
 
-inline bool RertSmRefineOneWalk() {
-  static const bool on = [] {
+// 1: on.  Two more values only take a part of the work away to time the rest (a diagnosis; the answers are then
+// wrong): 2: the segments of the boxes are not tested; 3: the tree is not walked.
+inline int RertSmRefineOneWalkMode() {
+  static const int mode = [] {
     const char* value = std::getenv("RERT_SM_REFINE_ONE_WALK");
-    return value != nullptr && value[0] == '1';
+    return value == nullptr ? 0 : std::atoi(value);
   }();
-  return on;
+  return mode;
 }
+inline bool RertSmRefineOneWalk() { return RertSmRefineOneWalkMode() > 0; }
 
 constexpr uint32_t kRertSmOneWalkBoxes = 64;
 
 template <typename POINT_T, typename INDEX_T>
 void RertSmRefineOneWalkLaunch(const rmm::cuda_stream_view& stream, const rert::SmView view,
                                const LaunchParamsPointMultiPolygonQuery<POINT_T, INDEX_T>& params) {
+  const int mode = RertSmRefineOneWalkMode();
   auto pair = [=] __device__(uint32_t i) {
     const auto& multi_polygons = params.multi_polygons;
     auto point_idx = params.query_point_ids[i];
@@ -98,7 +102,7 @@ void RertSmRefineOneWalkLaunch(const rmm::cuda_stream_view& stream, const rert::
           }
           return CUBQL_CONTINUE_TRAVERSAL;
         };
-        rert::SmForEachLeaf(view, all, keep);
+        if (mode != 3) rert::SmForEachLeaf(view, all, keep);
       }
 
       if (one_walk) {
@@ -117,6 +121,7 @@ void RertSmRefineOneWalkLaunch(const rmm::cuda_stream_view& stream, const rert::
             if (params.aabb_part_ids[aabb_id] != part || params.aabb_ring_ids[aabb_id] != ring_idx) {
               continue;
             }
+            if (mode == 2) continue;
             const auto& vertex_offsets = params.aabb_vertex_offsets[aabb_id];
             for (auto v = vertex_offsets.first; v < vertex_offsets.second; ++v) {
               locator.countSegment(p, ring.get_point(v), ring.get_point(v + 1));
