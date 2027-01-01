@@ -89,6 +89,11 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
   bool RertProbePointWkb(const uint8_t* const* runs, const uint32_t* run_points,
                          uint32_t n_runs, std::vector<uint32_t>* build_indices,
                          std::vector<uint32_t>* probe_indices) override;
+  // ReRT-Mux: RERT_POINTS_ONE_PASS
+  bool RertProbePointViews(const uint8_t* views, uint32_t n_views,
+                           const uint8_t* const* buffers, const uint64_t* buffer_bytes,
+                           uint32_t n_buffers, std::vector<uint32_t>* build_indices,
+                           std::vector<uint32_t>* probe_indices) override;
 
  private:
   RTSpatialIndexConfig config_;

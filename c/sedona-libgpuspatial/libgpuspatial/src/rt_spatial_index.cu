@@ -17,6 +17,7 @@
 // under the License.
 #include "gpuspatial/index/rt_spatial_index.cuh"
 #include "gpuspatial/index/rert_point_wkb.cuh"  // ReRT-Mux
+#include "gpuspatial/index/rert_point_staging.hpp"  // ReRT-Mux
 #define CUBQL_GPU_BUILDER_IMPLEMENTATION 1     // ReRT-Mux: RERT_SM_TRAVERSAL
 #include "gpuspatial/index/rert_sm_index.cuh"  // ReRT-Mux
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
@@ -411,6 +412,43 @@ bool RTSpatialIndex<SCALAR_T, N_DIM>::RertProbePointWkb(
   } handoff(&points);
   Probe(nullptr, points.size(), build_indices, probe_indices);
   return true;
+}
+
+// ReRT-Mux: RERT_POINTS_ONE_PASS (index/rert_point_staging.hpp)
+template <typename SCALAR_T, int N_DIM>
+bool RTSpatialIndex<SCALAR_T, N_DIM>::RertProbePointViews(
+    const uint8_t* views, uint32_t n_views, const uint8_t* const* buffers,
+    const uint64_t* buffer_bytes, uint32_t n_buffers,
+    std::vector<uint32_t>* build_indices, std::vector<uint32_t>* probe_indices) {
+  if constexpr (N_DIM != 2) {
+    return false;
+  } else {
+    static_assert(sizeof(point_t) == 2 * sizeof(SCALAR_T), "a point is its two coordinates");
+    rert::LaunchGate::OrdinaryScope rert_gate;  // RERT_LAUNCH_GATE
+    rmm::cuda_stream_view stream = rert_stream();
+    rmm::device_uvector<point_t> points{0, stream};
+    {
+      Instrument::Range rert_range("rert:decode_point_wkb");
+      RertMemoryLedgerScope rert_ledger("index.decode_point_wkb", 1);
+      rert::CoreDispatch::Section rert_section("index.decode_point_wkb", rert_join_, 1);
+      rert::PointStaging::Lease staging(size_t{n_views} * sizeof(point_t));
+      if (!rert::GatherPointViews<SCALAR_T>(views, n_views, buffers, buffer_bytes, n_buffers,
+                                            static_cast<SCALAR_T*>(staging.data()))) {
+        return false;
+      }
+      points.resize(n_views, stream);
+      CUDA_CHECK(cudaMemcpyAsync(points.data(), staging.data(), size_t{n_views} * sizeof(point_t),
+                                 cudaMemcpyHostToDevice, stream.value()));
+      // the points are on the device before the block goes back and before Probe, which may use another stream
+      stream.synchronize();
+    }
+    struct Handoff {
+      explicit Handoff(void* p) { rert_probe_points = p; }
+      ~Handoff() { rert_probe_points = nullptr; }
+    } handoff(&points);
+    Probe(nullptr, points.size(), build_indices, probe_indices);
+    return true;
+  }
 }
 
 template <typename SCALAR_T, int N_DIM>

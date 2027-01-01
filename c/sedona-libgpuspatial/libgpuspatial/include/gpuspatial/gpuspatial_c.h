@@ -233,6 +233,25 @@ int GpuSpatialRertProbePointWkb(struct SedonaFloatIndex2D* self,
                                                 uint32_t length, void* user_data),
                                 void* user_data);
 
+/** ReRT-Mux: probe with query points given as the Arrow binary views of their WKB, read
+ *  by the host in one pass into page-locked memory (RERT_POINTS_ONE_PASS, see
+ *  index/rert_point_staging.hpp). `views` are `n_views` views of 16 bytes each, `buffers`
+ *  and `buffer_bytes` the data buffers of their array and the lengths of those. The probe
+ *  index of a pair counts the views.
+ *  @return 0 on success, ENOTSUP with nothing probed if some value is not a little-endian
+ *  2D point (the caller then probes another way), another value on error (see
+ *  context_get_last_error)
+ */
+int GpuSpatialRertProbePointViews(struct SedonaFloatIndex2D* self,
+                                  struct SedonaSpatialIndexContext* context,
+                                  const uint8_t* views, uint32_t n_views,
+                                  const uint8_t* const* buffers,
+                                  const uint64_t* buffer_bytes, uint32_t n_buffers,
+                                  int (*callback)(const uint32_t* build_indices,
+                                                  const uint32_t* probe_indices,
+                                                  uint32_t length, void* user_data),
+                                  void* user_data);
+
 /** ReRT-Mux: whether refiners created from now on keep the refinement BVH of their build side
  *  between calls (gpu.rert_cache_index_reuse_refine_bvh, see relate/rert_refine_bvh.hpp)
  */

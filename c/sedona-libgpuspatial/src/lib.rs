@@ -224,6 +224,19 @@ mod sys {
             let points: Vec<u32> = runs.iter().map(|run| (run.len() / 21) as u32).collect();
             self.inner.rert_probe_point_wkb(&pointers, &points)
         }
+
+        /// ReRT-Mux: probes with points given as the Arrow binary views of their WKB, read by the host in
+        /// one pass into page-locked memory (RERT_POINTS_ONE_PASS). `buffers` are the data buffers of the
+        /// views' array. `Ok(None)`, with nothing probed, if some value is not a little-endian 2D point.
+        pub fn rert_probe_point_views(
+            &self,
+            views: &[u128],
+            buffers: &[&[u8]],
+        ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+            let pointers: Vec<*const u8> = buffers.iter().map(|buffer| buffer.as_ptr()).collect();
+            let lengths: Vec<u64> = buffers.iter().map(|buffer| buffer.len() as u64).collect();
+            self.inner.rert_probe_point_views(views, &pointers, &lengths)
+        }
     }
 
     /// A GPU-accelerated spatial refiner that can perform various spatial relation tests (e.g., Intersects, Contains) between two sets of geometries.
@@ -338,6 +351,13 @@ mod sys {
             Err(GpuSpatialError::GpuNotAvailable)
         }
         pub fn rert_probe_point_wkb(&self, _runs: &[&[u8]]) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+            Err(GpuSpatialError::GpuNotAvailable)
+        }
+        pub fn rert_probe_point_views(
+            &self,
+            _views: &[u128],
+            _buffers: &[&[u8]],
+        ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
             Err(GpuSpatialError::GpuNotAvailable)
         }
     }

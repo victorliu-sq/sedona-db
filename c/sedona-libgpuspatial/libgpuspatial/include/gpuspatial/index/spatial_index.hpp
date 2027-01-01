@@ -72,6 +72,20 @@ class SpatialIndex {
                                  std::vector<uint32_t>* stream_indices) {
     return false;
   }
+
+  /**
+   * ReRT-Mux: Probe with query points given as the Arrow binary views of their WKB, read by
+   * the host in one pass (RERT_POINTS_ONE_PASS, index/rert_point_staging.hpp).
+   * @return false, with nothing probed, if the index cannot take them this way or some
+   * value is not a little-endian 2D point; the caller then probes another way.
+   */
+  virtual bool RertProbePointViews(const uint8_t* views, uint32_t n_views,
+                                   const uint8_t* const* buffers,
+                                   const uint64_t* buffer_bytes, uint32_t n_buffers,
+                                   std::vector<uint32_t>* build_indices,
+                                   std::vector<uint32_t>* stream_indices) {
+    return false;
+  }
 };
 
 }  // namespace gpuspatial

@@ -313,6 +313,37 @@ struct GpuSpatialIndexFloat2DExporter {
     *build_indices_length = ctx->payload.build_indices.size();
   }
 
+  // ReRT-Mux: CProbe with the query points given as the views of their WKB (RERT_POINTS_ONE_PASS); ENOTSUP if
+  // they are refused
+  static int CRertProbePointViews(self_t* self, SedonaSpatialIndexContext* context,
+                                  const uint8_t* views, uint32_t n_views,
+                                  const uint8_t* const* buffers, const uint64_t* buffer_bytes,
+                                  uint32_t n_buffers,
+                                  int (*callback)(const uint32_t* build_indices,
+                                                  const uint32_t* probe_indices,
+                                                  uint32_t length, void* user_data),
+                                  void* user_data) {
+    gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
+        static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
+    gpuspatial::rert::LaunchStats::Scope rert_launch_stats("probe", 0, false);  // ReRT-Mux: RERT_LAUNCH_STATS
+    auto* p_ctx = static_cast<context_t*>(context->private_data);
+    try {
+      auto& buff = p_ctx->payload;
+      if (!use_index(self).RertProbePointViews(views, n_views, buffers, buffer_bytes, n_buffers,
+                                               &buff.build_indices, &buff.probe_indices)) {
+        return ENOTSUP;
+      }
+      return callback(buff.build_indices.data(), buff.probe_indices.data(),
+                      buff.build_indices.size(), user_data);
+    } catch (const std::exception& e) {
+      p_ctx->last_error = std::string(e.what());
+      return EINVAL;
+    } catch (...) {
+      p_ctx->last_error = "Unknown internal error";
+      return EINVAL;
+    }
+  }
+
   static void CGetProbeIndicesBuffer(struct SedonaSpatialIndexContext* context,
                                      uint32_t** probe_indices,
                                      uint32_t* probe_indices_length) {
@@ -511,6 +542,20 @@ struct GpuSpatialRefinerExporter {
     return *(private_data->payload.refiner);
   }
 };
+
+// ReRT-Mux
+int GpuSpatialRertProbePointViews(struct SedonaFloatIndex2D* self,
+                                  struct SedonaSpatialIndexContext* context,
+                                  const uint8_t* views, uint32_t n_views,
+                                  const uint8_t* const* buffers,
+                                  const uint64_t* buffer_bytes, uint32_t n_buffers,
+                                  int (*callback)(const uint32_t* build_indices,
+                                                  const uint32_t* probe_indices,
+                                                  uint32_t length, void* user_data),
+                                  void* user_data) {
+  return GpuSpatialIndexFloat2DExporter::CRertProbePointViews(
+      self, context, views, n_views, buffers, buffer_bytes, n_buffers, callback, user_data);
+}
 
 // ReRT-Mux
 int GpuSpatialRertProbePointWkb(struct SedonaFloatIndex2D* self,

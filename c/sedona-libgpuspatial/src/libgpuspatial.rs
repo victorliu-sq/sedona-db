@@ -316,6 +316,51 @@ impl FloatIndex2D {
         runs: &[*const u8],
         run_points: &[u32],
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>, GpuSpatialError> {
+        self.rert_probe_refusable(|index, context, user_data| unsafe {
+            GpuSpatialRertProbePointWkb(
+                index,
+                context,
+                runs.as_ptr(),
+                run_points.as_ptr(),
+                runs.len() as u32,
+                Some(probe_callback_wrapper),
+                user_data,
+            )
+        })
+    }
+
+    /// ReRT-Mux: `probe` with the query points given as the Arrow binary views of their WKB
+    /// (`GpuSpatialRertProbePointViews`, RERT_POINTS_ONE_PASS): `views` are the views, `buffers` and
+    /// `buffer_bytes` the addresses and the lengths of the data buffers of their array. `Ok(None)`,
+    /// with nothing probed, if some value is not a little-endian 2D point: the caller then probes
+    /// another way.
+    pub fn rert_probe_point_views(
+        &self,
+        views: &[u128],
+        buffers: &[*const u8],
+        buffer_bytes: &[u64],
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, GpuSpatialError> {
+        self.rert_probe_refusable(|index, context, user_data| unsafe {
+            GpuSpatialRertProbePointViews(
+                index,
+                context,
+                views.as_ptr() as *const u8,
+                views.len() as u32,
+                buffers.as_ptr(),
+                buffer_bytes.as_ptr(),
+                buffers.len() as u32,
+                Some(probe_callback_wrapper),
+                user_data,
+            )
+        })
+    }
+
+    /// ReRT-Mux: a probe that the library may refuse (ENOTSUP, `Ok(None)`): `call` is given the index, a
+    /// context made for the call and the user data of `probe_callback_wrapper`, and returns the status.
+    fn rert_probe_refusable(
+        &self,
+        call: impl FnOnce(*mut SedonaFloatIndex2D, *mut SedonaSpatialIndexContext, *mut c_void) -> i32,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, GpuSpatialError> {
         const ENOTSUP: i32 = 95; // Linux, the only platform libgpuspatial is built for
         let create_context_fn = self.inner.index.create_context;
         let destroy_context_fn = self.inner.index.destroy_context;
@@ -334,15 +379,7 @@ impl FloatIndex2D {
             if let Some(create_ctx) = create_context_fn {
                 create_ctx(&mut ctx);
             }
-            let status = GpuSpatialRertProbePointWkb(
-                index_ptr,
-                &mut ctx,
-                runs.as_ptr(),
-                run_points.as_ptr(),
-                runs.len() as u32,
-                Some(probe_callback_wrapper),
-                &mut state as *mut _ as *mut c_void,
-            );
+            let status = call(index_ptr, &mut ctx, &mut state as *mut _ as *mut c_void);
             let outcome = if status == 0 {
                 Ok(true)
             } else if let Some(callback_error) = state.error.take() {

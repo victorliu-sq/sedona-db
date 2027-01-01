@@ -28,6 +28,10 @@
 //!   (`EvaluatedGeometryArray::rert_new_undecoded`): nothing is computed from it until something asks.
 //! * [`probe`] hands the WKB of such an array to the device as it is (`rert_probe_point_wkb`); bytes that
 //!   lie scattered over many buffers are copied into one piece first.
+//!   With RERT_POINTS_ONE_PASS=1 in the environment it hands over the array's views instead
+//!   (`rert_probe_point_views`): the library reads the coordinates in one pass over the views, straight into
+//!   memory the device is sent from (libgpuspatial index/rert_point_staging.hpp), and nothing is listed or
+//!   copied here.
 //!
 //! Whatever else asks for the boxes or the readers of an undecoded array (the build side, a spill, a
 //! partitioned probe) gets them from the original factory on first use, and so does this file when the
@@ -54,6 +58,10 @@ const POINT_WKB_BYTES: u32 = 21;
 /// host (a copy of the bytes, 21 a point; nothing is parsed), so that the device is sent one piece and not
 /// thousands of small ones.
 const MOST_RUNS: usize = 64;
+
+/// RERT_POINTS_ONE_PASS=1 in the environment: see the top of this file.
+static ONE_PASS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("RERT_POINTS_ONE_PASS").is_ok_and(|v| v == "1"));
 
 /// RERT_GPU_DECODE_POINT_WKB_LOG=1 in the environment: one line on stderr per evaluated array and per probe.
 static LOG: LazyLock<bool> =
@@ -161,6 +169,23 @@ pub(crate) fn probe(
     };
     if views.null_count() != 0 {
         return Ok(None);
+    }
+    if *ONE_PASS {
+        let buffers: Vec<&[u8]> = views.data_buffers().iter().map(|b| b.as_slice()).collect();
+        let pairs = index
+            .rert_probe_point_views(&views.views()[range.clone()], &buffers)
+            .map_err(|e| DataFusionError::Execution(format!("GPU spatial query failed: {:?}", e)))?;
+        if *LOG {
+            eprintln!(
+                "rert_gpu_decode_point_wkb probe: {} rows sent in one pass, {}",
+                range.len(),
+                if pairs.is_some() { "taken" } else { "refused" }
+            );
+        }
+        if pairs.is_some() {
+            return Ok(pairs);
+        }
+        // refused (a value that is not a little-endian 2D point): the way below says what is wrong with it
     }
     let Some(runs) = point_runs(views, range.clone()) else {
         if *LOG {
