@@ -38,6 +38,7 @@
 #include "gpuspatial/index/rert_sm_query.cuh"
 #include "gpuspatial/rt/rert_core_dispatch.hpp"
 #include "gpuspatial/rt/rert_sm_groups.hpp"
+#include "gpuspatial/rt/rert_sm_group_allocator.hpp"
 #include "gpuspatial/utils/array_view.hpp"
 #include "gpuspatial/utils/queue_view.hpp"
 
@@ -180,9 +181,8 @@ void SmPointQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<
   SmGroups::Lease lease(stream, points.size());  // RERT_SM_GROUPS: the walk goes on a stream of its group
   stream = lease.stream();
   const auto view = SmViewOf(index);
-  thrust::for_each(
-      rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
-      thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(points.size())),
+  SmGroupWalk walk(stream, points.size());  // RERT_SM_GROUP_CAP: the walk's groups of SMs
+  auto one =
       [=] __device__(uint32_t i) mutable {
         const POINT_T p = points[i];
         if (p.empty()) return;
@@ -209,7 +209,16 @@ void SmPointQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<
         };
         SmForEachLeaf(view, q, leaf);
         if (found > 0) atomicAdd(count, found);
-      });
+      };
+  if (walk.on()) {  // a part of the walk on each group
+    walk.Launch(static_cast<uint32_t>(points.size()), [&](cudaStream_t part, uint32_t first, uint32_t last) {
+      thrust::for_each(rmm::exec_policy_nosync(rmm::cuda_stream_view(part)),
+                       thrust::counting_iterator<uint32_t>(first), thrust::counting_iterator<uint32_t>(last), one);
+    });
+    return;
+  }
+  thrust::for_each(rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
+                   thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(points.size())), one);
 }
 
 // rects1: the index's boxes, rects2: the probe boxes.  Appends (rect1, rect2) like the two box-query shaders.
@@ -220,9 +229,8 @@ void SmBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BO
   SmGroups::Lease lease(stream, rects2.size());  // RERT_SM_GROUPS: the walk goes on a stream of its group
   stream = lease.stream();
   const auto view = SmViewOf(index);
-  thrust::for_each(
-      rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
-      thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(rects2.size())),
+  SmGroupWalk walk(stream, rects2.size());  // RERT_SM_GROUP_CAP: the walk's groups of SMs
+  auto one =
       [=] __device__(uint32_t i) mutable {
         const BOX_T rect2 = rects2[i];
         if (!rect2.valid()) return;
@@ -244,7 +252,16 @@ void SmBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BO
         };
         SmForEachLeaf(view, q, leaf);
         if (found > 0) atomicAdd(count, found);
-      });
+      };
+  if (walk.on()) {  // a part of the walk on each group
+    walk.Launch(static_cast<uint32_t>(rects2.size()), [&](cudaStream_t part, uint32_t first, uint32_t last) {
+      thrust::for_each(rmm::exec_policy_nosync(rmm::cuda_stream_view(part)),
+                       thrust::counting_iterator<uint32_t>(first), thrust::counting_iterator<uint32_t>(last), one);
+    });
+    return;
+  }
+  thrust::for_each(rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
+                   thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(rects2.size())), one);
 }
 
 }  // namespace rert

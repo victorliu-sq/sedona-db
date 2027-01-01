@@ -47,6 +47,7 @@
 #include "gpuspatial/rt/launch_parameters.cuh"
 #include "gpuspatial/rt/rert_core_dispatch.hpp"
 #include "gpuspatial/rt/rert_sm_groups.hpp"
+#include "gpuspatial/rt/rert_sm_group_allocator.hpp"
 #include "gpuspatial/utils/helpers.cuh"
 #include "rt/shaders/polygon_polygon_relate_common.cuh"
 
@@ -111,9 +112,25 @@ __global__ void RertSmForEachKernel(uint32_t n, F f) {
   if (i < n) f(i);
 }
 
+// RERT_SM_GROUP_CAP (rt/rert_sm_group_allocator.hpp): f(i) for every i in [first, last), a part of a walk
+template <typename F>
+__global__ void RertSmForEachRangeKernel(uint32_t first, uint32_t last, F f) {
+  const uint32_t i = first + blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < last) f(i);
+}
+
 template <typename F>
 void RertSmForEach(const rmm::cuda_stream_view& stream, uint32_t n, F f) {
   if (n == 0) return;
+  // RERT_SM_GROUP_CAP: the walk the calling thread is in has groups of SMs; a part of it on each
+  if (rert::SmGroupWalk* walk = rert::SmGroupWalk::Current(); walk != nullptr && walk->on()) {
+    walk->Launch(n, [&](cudaStream_t part, uint32_t first, uint32_t last) {
+      RertSmForEachRangeKernel<<<(last - first + kRertSmBlock - 1) / kRertSmBlock, kRertSmBlock, 0, part>>>(
+          first, last, f);
+      CUDA_CHECK(cudaGetLastError());
+    });
+    return;
+  }
   RertSmForEachKernel<<<(n + kRertSmBlock - 1) / kRertSmBlock, kRertSmBlock, 0, stream.value()>>>(n, f);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -210,6 +227,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
                   const LaunchParamsPolygonPointQuery<POINT_T, INDEX_T>& params) {
   const auto view = rert::SmViewOf(index);
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
+  rert::SmGroupWalk walk(stream, params.query_size);  // RERT_SM_GROUP_CAP: the walk's groups of SMs
   RertSmForEach(
       lease.stream(), static_cast<uint32_t>(params.query_size),
       [=] __device__(uint32_t i) {
@@ -309,6 +327,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   if (const char* counts = RertSmRefineCountsPath()) RertSmRefineCounts(stream, index, params, counts);
   const auto view = rert::SmViewOf(index);
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
+  rert::SmGroupWalk walk(stream, params.query_size);  // RERT_SM_GROUP_CAP: the walk's groups of SMs
   if (RertSmRefineOneWalk()) {  // RERT_SM_REFINE_ONE_WALK, on unless 0
     RertSmRefineOneWalkLaunch(lease.stream(), view, params);
     return;
@@ -434,6 +453,12 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
   // the caller chose num_threads for the SMs of its context; the group may hold fewer threads at once
   if (lease.sms() > 0) num_threads = RertSmThreadsPerPair(params.query_size, num_threads, lease.sms());
+  // RERT_SM_GROUP_CAP: the walk's groups of SMs, asked for as four threads a pair; the threads of a pair in one part
+  rert::SmGroupWalk walk(stream, params.query_size * 4);
+  if (walk.on()) {
+    num_threads = RertSmThreadsPerPair(params.query_size, num_threads, walk.sms());
+    walk.set_align(num_threads);
+  }
   RertSmForEach(
       lease.stream(), static_cast<uint32_t>(params.query_size * num_threads),
       [=] __device__(uint32_t launch_idx) {
@@ -570,6 +595,12 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
   // the caller chose num_threads for the SMs of its context; the group may hold fewer threads at once
   if (lease.sms() > 0) num_threads = RertSmThreadsPerPair(params.query_size, num_threads, lease.sms());
+  // RERT_SM_GROUP_CAP: the walk's groups of SMs, asked for as four threads a pair; the threads of a pair in one part
+  rert::SmGroupWalk walk(stream, params.query_size * 4);
+  if (walk.on()) {
+    num_threads = RertSmThreadsPerPair(params.query_size, num_threads, walk.sms());
+    walk.set_align(num_threads);
+  }
   RertSmForEach(
       lease.stream(), static_cast<uint32_t>(params.query_size * num_threads),
       [=] __device__(uint32_t launch_idx) {
