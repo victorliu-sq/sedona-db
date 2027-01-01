@@ -25,10 +25,14 @@
 // is issued on its group, so it runs on that group's SMs only.
 //
 //   wanted   one group per rays_per_group (4096) rays, at least one, at most c
-//   given    a walk that wants one group: a free group (the group of 2 SMs first); none free: no group, the walk
-//            is issued on the caller's stream as without this switch and the device finds it room
-//            a walk that wants more: as many as are free, at most what it wants; none free: it waits until a
-//            group comes back, first come first served.  Groups of 4 SMs only.
+//   given    all the groups a walk wants, or none: a walk on a part of what it wants runs as many times longer
+//            as the part is smaller (measured: a walk of 1.8 million rays 6.5 ms on 12 groups, 63 ms on one).
+//            a large walk (more than large_rays, 100,000, rays): waits, first come first served, until the
+//              groups it wants are free.  Large walks together hold at most all groups of 4 SMs but `reserve`
+//              (2) of them, so some SMs never have a large walk on them.
+//            any other walk: never waits.  Its groups if they are free and no large walk waits for groups (the
+//              group of 2 SMs first for a walk that wants one), else no group: the walk is issued on the
+//              caller's stream as without this switch and the device finds it room.
 //   back     a group comes back when its part of the walk has ended
 //
 // Only a walk's kernels go on a group (one launch and one wait per part).  Everything else a query does on the
@@ -45,12 +49,11 @@
 // caller's stream reads the walk's results) and gives the groups back.
 //
 // Trials, while the rule is being tuned (unset: the defaults above):
-//   RERT_SM_GROUP_SMS=<n>            SMs of a group (4; a multiple of what the device asks for, 2 on an L4)
-//   RERT_SM_GROUP_RAYS=<n>           rays per wanted group (4096)
-//   RERT_SM_GROUP_LARGE_TOTAL=<t>    walks of more than RERT_SM_GROUP_LARGE_RAYS (100000) rays hold at most t
-//                                    groups together; 0: no such limit
-//   RERT_SM_GROUP_NO_WAIT=1          a walk that wants more than one group and finds none free does not wait: no
-//                                    group, as a walk that wants one
+//   RERT_SM_GROUP_SMS=<n>          SMs of a group (4; a multiple of what the device asks for, 2 on an L4)
+//   RERT_SM_GROUP_RAYS=<n>         rays per wanted group (4096)
+//   RERT_SM_GROUP_LARGE_RAYS=<n>   a walk of more rays than this is a large walk (100000)
+//   RERT_SM_GROUP_RESERVE=<n>      groups of 4 SMs that large walks never hold (2)
+//   RERT_SM_GROUP_MIN_RAYS=<n>     a walk of fewer rays than this takes no group at all (0)
 //
 // Unset or 0: off.  Not together with RERT_SM_GROUPS (rt/rert_sm_groups.hpp, two fixed groups in one context).
 // RERT_SM_TRAVERSAL_LOG: the `where` of a walk's line is sm_groups_<k>, k the groups it was given.
@@ -90,43 +93,43 @@ class SmGroupAllocator {
   bool enabled() const { return cap_ > 0 && CoreDispatch::Get().sm_only(); }
   const Group& group(int g) const { return groups_[g]; }
 
+  // A walk of fewer rays than this takes no group and does not ask.
+  size_t min_rays() const { return min_rays_; }
+
   // The groups of a walk of `rays` rays; empty: none, the walk goes on the caller's stream.
   std::vector<int> Take(size_t rays) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (!made_) Make();
-    const size_t want = std::min<size_t>(cap_, std::max<size_t>(1, (rays + rays_per_group_ - 1) / rays_per_group_));
+    size_t want = std::min<size_t>(cap_, std::max<size_t>(1, (rays + rays_per_group_ - 1) / rays_per_group_));
     std::vector<int> taken;
-    if (want == 1) {
-      if (odd_ >= 0 && odd_free_) {
+    if (rays <= large_rays_) {  // never waits: what it wants, or nothing
+      if (want == 1 && odd_ >= 0 && odd_free_) {
         odd_free_ = false;
         taken.push_back(odd_);
-      } else if (!free_.empty()) {
-        taken.push_back(free_.back());
-        free_.pop_back();
+      } else if (line_.empty() && free_.size() >= want) {  // not while a large walk waits for groups
+        for (size_t i = 0; i < want; i++) {
+          taken.push_back(free_.back());
+          free_.pop_back();
+        }
       }
       return taken;
     }
-    const bool large = large_total_ > 0 && rays > large_rays_;
-    auto room = [&]() -> size_t {  // groups this walk could take now
-      const size_t of_large = large ? (large_held_ < large_total_ ? large_total_ - large_held_ : 0) : want;
-      return std::min(free_.size(), of_large);
-    };
-    if (room() == 0) {
-      if (no_wait_) return taken;
+    const size_t budget = full_groups_ > reserve_ ? full_groups_ - reserve_ : 1;  // of all large walks together
+    want = std::min(want, budget);
+    auto room = [&] { return std::min(free_.size(), budget - std::min(budget, large_held_)); };
+    if (!line_.empty() || room() < want) {
       const uint64_t ticket = next_ticket_++;
       line_.push_back(ticket);
-      came_back_.wait(lock, [&] { return line_.front() == ticket && room() > 0; });
+      came_back_.wait(lock, [&] { return line_.front() == ticket && room() >= want; });
       line_.erase(line_.begin());
       came_back_.notify_all();  // the next in line may find room as well
     }
-    const size_t n = std::min(want, room());
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < want; i++) {
       taken.push_back(free_.back());
       free_.pop_back();
+      large_walk_[taken.back()] = true;
     }
-    if (large) large_held_ += n;
-    large_walk_.resize(groups_.size(), false);
-    for (int g : taken) large_walk_[g] = large;
+    large_held_ += want;
     return taken;
   }
 
@@ -136,7 +139,7 @@ class SmGroupAllocator {
       odd_free_ = true;
       return;
     }
-    if (g < static_cast<int>(large_walk_.size()) && large_walk_[g]) {
+    if (large_walk_[g]) {
       large_walk_[g] = false;
       large_held_--;
     }
@@ -167,9 +170,9 @@ class SmGroupAllocator {
                : Env("RERT_SM_GROUP_CAP", 0);
     group_sms_ = static_cast<uint32_t>(std::max<size_t>(1, Env("RERT_SM_GROUP_SMS", 4)));
     rays_per_group_ = std::max<size_t>(1, Env("RERT_SM_GROUP_RAYS", 4096));
-    large_total_ = Env("RERT_SM_GROUP_LARGE_TOTAL", 0);
     large_rays_ = Env("RERT_SM_GROUP_LARGE_RAYS", 100000);
-    no_wait_ = Env("RERT_SM_GROUP_NO_WAIT", 0) != 0;
+    reserve_ = Env("RERT_SM_GROUP_RESERVE", 2);
+    min_rays_ = Env("RERT_SM_GROUP_MIN_RAYS", 0);
   }
   static void Check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string("RERT_SM_GROUP_CAP: ") + what + " failed");
@@ -230,6 +233,8 @@ class SmGroupAllocator {
         odd_free_ = true;
       }
     }
+    full_groups_ = free_.size();
+    large_walk_.assign(groups_.size(), false);
     CUcontext popped = nullptr;
     Check(cuCtxPopCurrent(&popped) == CUDA_SUCCESS, "cuCtxPopCurrent");
     made_ = true;
@@ -238,9 +243,10 @@ class SmGroupAllocator {
   size_t cap_ = 0;             // RERT_SM_GROUP_CAP; 0: off
   uint32_t group_sms_ = 4;
   size_t rays_per_group_ = 4096;
-  size_t large_total_ = 0;     // RERT_SM_GROUP_LARGE_TOTAL; 0: no limit
   size_t large_rays_ = 100000;
-  bool no_wait_ = false;
+  size_t reserve_ = 2;
+  size_t min_rays_ = 0;
+  size_t full_groups_ = 0;     // how many groups of group_sms_ SMs there are
   std::mutex mutex_;
   bool made_ = false;
   std::vector<Group> groups_;
@@ -261,7 +267,7 @@ class SmGroupWalk {
     previous_ = Current();
     Current() = this;
     auto& allocator = SmGroupAllocator::Get();
-    if (!allocator.enabled() || rays == 0) return;
+    if (!allocator.enabled() || rays == 0 || rays < allocator.min_rays()) return;
     stream.synchronize();
     groups_ = allocator.Take(rays);
     issued_.assign(groups_.size(), false);
