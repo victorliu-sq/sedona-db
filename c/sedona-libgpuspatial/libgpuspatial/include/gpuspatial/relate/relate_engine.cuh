@@ -25,7 +25,21 @@
 
 #include <thrust/pair.h>
 
+#include <cstdlib>  // ReRT-Mux
+
 namespace gpuspatial {
+
+// ReRT-Mux: a trial.  RERT_REFINE_SEGS_PER_BOX=<n>: how many consecutive segments of a ring one box of the
+// refinement tree covers (32 as the library comes).  A pair tests every segment of each box its ray reaches, so
+// fewer segments a box are fewer tests a pair and more boxes in the tree.
+inline int RertRefineSegsPerBox() {
+  static const int segs = [] {
+    const char* value = std::getenv("RERT_REFINE_SEGS_PER_BOX");
+    const int n = value == nullptr ? 0 : std::atoi(value);
+    return n > 0 ? n : 32;
+  }();
+  return segs;
+}
 
 template <typename POINT_T, typename INDEX_T>
 class RelateEngine {
@@ -36,7 +50,7 @@ class RelateEngine {
     bool bvh_fast_build = false;
     bool bvh_compact = true;
     float memory_quota = 0.8;
-    int segs_per_aabb = 32;
+    int segs_per_aabb = RertRefineSegsPerBox();  // ReRT-Mux: a trial, RERT_REFINE_SEGS_PER_BOX; 32 as the library comes
   };
 
   RelateEngine() = default;
