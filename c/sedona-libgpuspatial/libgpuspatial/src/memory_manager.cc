@@ -23,6 +23,7 @@
 #include "gpuspatial/rt/rert_core_dispatch.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
 #include "rmm/aligned.hpp"
+#include "rmm/cuda_stream_view.hpp"
 #include "rmm/mr/callback_memory_resource.hpp"
 #include "rmm/mr/cuda_memory_resource.hpp"
 #include "gpuspatial/utils/logger.hpp"
