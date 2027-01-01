@@ -41,7 +41,8 @@
 //! whether it built its index (1) or found it (0), megabytes estimated, megabytes at its peak, megabytes it left
 //! behind (in the caches), ms it waited for admission, ms from admission to its end, the join's number.  The last
 //! three columns are the reclaim's: the pieces of cached data dropped to let the join in, the megabytes that gave
-//! back, and the ms it took.
+//! back, and the ms it took.  `left_pool_mb` (RERT_DEVICE_POOL, libgpuspatial mem/rert_device_pool.hpp): megabytes
+//! the join still held in the pool of working memory when it ended; they should be 0.
 //! RERT_SCHEDULER_MAX_WAIT_MS (20000 unless set): a join that has waited this long is let in whatever the budget
 //! says, so that joins which wait for each other's memory do not wait for ever.
 
@@ -151,7 +152,7 @@ static GLOBAL: LazyLock<Option<RertScheduler>> = LazyLock::new(|| {
         let mut file = File::create(format!("{dir}/scheduler_joins.csv")).ok()?;
         writeln!(
             file,
-            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join,waited_build_ms,waited_memory_ms,waited_turn_ms,kept_mb,reserved_mb,limit_mb,running,reclaimed,reclaimed_mb,reclaim_ms"
+            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join,waited_build_ms,waited_memory_ms,waited_turn_ms,kept_mb,reserved_mb,limit_mb,running,reclaimed,reclaimed_mb,reclaim_ms,left_pool_mb"
         )
         .ok()?;
         Some(Mutex::new(file))
@@ -341,7 +342,7 @@ impl RertJoinTicket {
 
 impl Drop for RertJoinTicket {
     fn drop(&mut self) {
-        let (peak, left) = sedona_libgpuspatial::rert_join_end(self.join);
+        let (peak, left, left_in_pool) = sedona_libgpuspatial::rert_join_end(self.join);
         let built = self.built.load(Ordering::Relaxed);
         let mut state = self.scheduler.state.lock();
         state.budget.release(self.estimate);
@@ -353,7 +354,7 @@ impl Drop for RertJoinTicket {
             let mb = |bytes: u64| bytes as f64 / 1048576.0;
             let _ = writeln!(
                 record.lock(),
-                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.0},{:.0},{:.0},{},{},{:.0},{}",
+                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.0},{:.0},{:.0},{},{},{:.0},{},{:.1}",
                 (self.admitted - self.scheduler.started).as_millis(),
                 self.context,
                 mb(self.build_bytes as u64),
@@ -373,7 +374,8 @@ impl Drop for RertJoinTicket {
                 self.running_at_admission,
                 self.reclaimed.0,
                 mb(self.reclaimed.1),
-                self.reclaimed.2
+                self.reclaimed.2,
+                mb(left_in_pool)
             );
         }
     }

@@ -73,6 +73,7 @@ RertRefineBvh<INDEX_T>* RelateEngine<POINT_T, INDEX_T>::RertSharedRefineBVH(
     return nullptr;
   }
   rert::OptixHomeScope rert_home;  // RERT_OPTIX_CONTEXTS: every context copies this BVH
+  rert::KeptMemory rert_kept(shared->kept);  // RERT_DEVICE_POOL: the BVH stays as long as its refiner
   // RERT_SM_TRAVERSAL: the same boxes as a BVH for the SMs, next to the OptiX one
   rert_sm_target_ =
       rert::CoreDispatch::Get().enabled(rert::CoreDispatch::kRefine) ? &shared->sm : nullptr;

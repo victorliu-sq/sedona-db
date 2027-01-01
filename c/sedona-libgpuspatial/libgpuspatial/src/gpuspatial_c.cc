@@ -154,6 +154,7 @@ struct GpuSpatialIndexFloat2DExporter {
     runtime_data_t* rdata;
     int rert_slot = 0;  // ReRT-Mux: the CUDA context this index lives in
     uint64_t rert_join = 0;  // ReRT-Mux: its join, for RERT_SM_TRAVERSAL_LOG
+    bool rert_kept = false;  // ReRT-Mux: RERT_DEVICE_POOL, a cache will keep it (its memory is not working memory)
   };
 
   struct ResultBuffer {
@@ -205,7 +206,9 @@ struct GpuSpatialIndexFloat2DExporter {
     out->context_get_last_error = &CContextGetLastError;
     out->release = &CRelease;
     out->private_data =
-        new private_data_t{Payload{std::move(uniq_index), rdata, rert_slot, rert_join}, ""};
+        new private_data_t{Payload{std::move(uniq_index), rdata, rert_slot, rert_join,
+                                   gpuspatial::rert::ElasticMemory::NextKept()},
+                           ""};
   }
 
   static void CCreateContext(struct SedonaSpatialIndexContext* context) {
@@ -227,6 +230,8 @@ struct GpuSpatialIndexFloat2DExporter {
   static int CPushBuild(self_t* self, const float* buf, uint32_t n_rects) {
     gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
         static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
+    gpuspatial::rert::KeptMemory rert_kept(  // ReRT-Mux: RERT_DEVICE_POOL
+        static_cast<private_data_t*>(self->private_data)->payload.rert_kept);
     return SafeExecute(static_cast<private_data_t*>(self->private_data), [&] {
       auto* rects = reinterpret_cast<const spatial_index_t::box_t*>(buf);
       use_index(self).PushBuild(rects, n_rects);
@@ -237,6 +242,8 @@ struct GpuSpatialIndexFloat2DExporter {
     gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
         static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     gpuspatial::rert::LaunchStats::Scope rert_launch_stats("build_index", 0, false);  // ReRT-Mux: RERT_LAUNCH_STATS
+    gpuspatial::rert::KeptMemory rert_kept(  // ReRT-Mux: RERT_DEVICE_POOL
+        static_cast<private_data_t*>(self->private_data)->payload.rert_kept);
     return SafeExecute(static_cast<private_data_t*>(self->private_data),
                        [&] { use_index(self).FinishBuilding(); });
   }
@@ -360,6 +367,7 @@ struct GpuSpatialRefinerExporter {
     runtime_data_t* rdata;
     int rert_slot = 0;  // ReRT-Mux: the CUDA context this refiner lives in
     uint64_t rert_join = 0;  // ReRT-Mux: its join, for RERT_SM_TRAVERSAL_LOG
+    bool rert_kept = false;  // ReRT-Mux: RERT_DEVICE_POOL, a cache will keep it (its memory is not working memory)
   };
   using private_data_t = GpuSpatialWrapper<Payload>;
 
@@ -397,7 +405,9 @@ struct GpuSpatialRefinerExporter {
     out->get_last_error = &CGetLastError;
     out->release = &CRelease;
     out->private_data = new private_data_t{
-        Payload{std::move(refiner), nanoarrow::UniqueArrayView(), rdata, rert_slot, rert_join}, ""};
+        Payload{std::move(refiner), nanoarrow::UniqueArrayView(), rdata, rert_slot, rert_join,
+                gpuspatial::rert::ElasticMemory::NextKept()},
+        ""};
   }
 
   static int CClear(SedonaSpatialRefiner* self) {
@@ -424,6 +434,8 @@ struct GpuSpatialRefinerExporter {
     gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
         static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     gpuspatial::rert::LaunchStats::Scope rert_launch_stats("push_refiner", 0, false);  // ReRT-Mux: RERT_LAUNCH_STATS
+    gpuspatial::rert::KeptMemory rert_kept(  // ReRT-Mux: RERT_DEVICE_POOL
+        static_cast<private_data_t*>(self->private_data)->payload.rert_kept);
     return SafeExecute(static_cast<private_data_t*>(self->private_data), [&] {
       auto* private_data = static_cast<private_data_t*>(self->private_data);
       auto* array_view = private_data->payload.build_array_view.get();
@@ -442,6 +454,8 @@ struct GpuSpatialRefinerExporter {
     gpuspatial::rert::CudaContextStats::Call rert_call(RertCallSlot(
         static_cast<private_data_t*>(self->private_data)->payload.rert_slot));  // ReRT-Mux
     gpuspatial::rert::LaunchStats::Scope rert_launch_stats("build_refiner", 0, false);  // ReRT-Mux: RERT_LAUNCH_STATS
+    gpuspatial::rert::KeptMemory rert_kept(  // ReRT-Mux: RERT_DEVICE_POOL
+        static_cast<private_data_t*>(self->private_data)->payload.rert_kept);
     return SafeExecute(static_cast<private_data_t*>(self->private_data),
                        [&] { use_refiner(self).FinishBuilding(); });
   }
@@ -533,9 +547,12 @@ void GpuSpatialRertMemory(uint64_t* device_free, uint64_t* in_use, uint64_t* in_
 void GpuSpatialRertJoinBegin(uint64_t join) { gpuspatial::rert::ElasticMemory::instance().JoinBegin(join); }
 
 // ReRT-Mux
-void GpuSpatialRertJoinEnd(uint64_t join, uint64_t* peak, uint64_t* held) {
-  gpuspatial::rert::ElasticMemory::instance().JoinEnd(join, peak, held);
+void GpuSpatialRertJoinEnd(uint64_t join, uint64_t* peak, uint64_t* held, uint64_t* held_in_pool) {
+  gpuspatial::rert::ElasticMemory::instance().JoinEnd(join, peak, held, held_in_pool);
 }
+
+// ReRT-Mux: RERT_DEVICE_POOL
+void GpuSpatialRertSetKeptMemory(bool kept) { gpuspatial::rert::ElasticMemory::NextKept() = kept; }
 
 // ReRT-Mux
 void GpuSpatialRertJoinEnter(uint64_t join) { gpuspatial::rert::ElasticMemory::ThreadJoin() = join; }

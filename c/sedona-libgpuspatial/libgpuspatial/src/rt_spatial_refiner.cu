@@ -15,6 +15,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+#include "gpuspatial/mem/rert_elastic_memory.hpp"  // ReRT-Mux
 #include "gpuspatial/mem/rert_memory_ledger.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_gate.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
@@ -97,6 +98,7 @@ RTSpatialRefiner::RTSpatialRefiner(const RTSpatialRefinerConfig& config)
   // ReRT-Mux: gpu.rert_cache_index_reuse_refine_bvh, as it is when this refiner is created
   if (RertReuseRefineBvhSwitch().load()) {
     rert_refine_bvh_ = std::make_unique<RertRefineBvh<index_t>>();
+    rert_refine_bvh_->kept = rert::ElasticMemory::NextKept();  // RERT_DEVICE_POOL
   }
 }
 
@@ -223,6 +225,7 @@ uint32_t RTSpatialRefiner::Refine(const ArrowArrayView* probe_array, Predicate p
     rert_probe_cache_t::Log("bypass", rert_probe_key);
   }
   if (!rert_probe_geoms) {
+    rert::KeptMemory rert_kept(rert_probe_cache);  // RERT_DEVICE_POOL: the cache keeps what is parsed here
     loader_t loader(thread_pool_);
     loader_t::Config loader_config;
     loader_config.memory_quota = config_.wkb_parser_memory_quota / config_.concurrency;

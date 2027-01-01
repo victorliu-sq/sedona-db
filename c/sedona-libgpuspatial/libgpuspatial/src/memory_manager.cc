@@ -16,6 +16,7 @@
 // under the License.
 
 #include "gpuspatial/mem/memory_manager.hpp"
+#include "gpuspatial/mem/rert_device_pool.hpp"  // ReRT-Mux
 #include "gpuspatial/mem/rert_elastic_memory.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_context_stats.hpp"  // ReRT-Mux
 #include "gpuspatial/rt/rert_cuda_contexts.hpp"  // ReRT-Mux
@@ -106,6 +107,16 @@ rmm::mr::callback_memory_resource RertElastic(RertSlots* arenas, RertRanges* ran
           }
           elastic.SmallFromDevice();
         }
+        // RERT_DEVICE_POOL: working memory comes from the pool of the process, whatever the context; what is kept
+        // from one query to the next, and a block the pool has no place for, comes from the device
+        if (!rert::ElasticMemory::ThreadKept() && rert::DevicePool::instance().enabled()) {
+          p = rert::DevicePool::instance().Take(n);
+          if (p != nullptr) {
+            elastic.Taken(p, n, true);
+            rert::CudaContextStats::instance().Allocated(slot, n);
+            return p;
+          }
+        }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(elastic.wait_ms());
         for (;;) {
           try {
@@ -127,7 +138,13 @@ rmm::mr::callback_memory_resource RertElastic(RertSlots* arenas, RertRanges* ran
       },
       [arenas, device, ranges](void* p, std::size_t n, cuda::stream_ref stream, void*) {
         const int slot = rert::CudaContexts::ThreadSlot();
-        if (rert::ElasticMemory::instance().Given(p, n)) {
+        const auto from = rert::ElasticMemory::instance().Given(p, n);
+        if (from == rert::ElasticMemory::kPool) {
+          // another stream, of any context, may be given this block next: what this stream still does with it
+          // has to be over (the arena does the same for its large blocks)
+          cudaStreamSynchronize(stream.get());
+          rert::DevicePool::instance().Give(p, n);
+        } else if (from == rert::ElasticMemory::kDevice) {
           rert::LaunchStats::Scope rert_stats("device_return", n >> 20, false);  // RERT_LAUNCH_STATS
           device->deallocate(stream, p, n, rmm::CUDA_ALLOCATION_ALIGNMENT);
         } else {
@@ -249,6 +266,13 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     }
     if (rert_contexts > 1) rert::CudaContexts::instance().Use(0);
     rert::ElasticMemory::instance().SetDeviceFree(rmm::available_device_memory().first);
+    // RERT_DEVICE_POOL: the pool of the process, taken once, in context 0 (rert_device_pool.hpp)
+    if (rert::DevicePool::ConfiguredBytes() > 0) {
+      const size_t pool_bytes = rert::DevicePool::ConfiguredBytes();
+      void* pool = arena_device->allocate(rmm::cuda_stream_default, pool_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      rert::DevicePool::instance().Init(pool, pool_bytes);
+      rert::ElasticMemory::instance().SetPoolBytes(pool_bytes);
+    }
     GPUSPATIAL_LOG_INFO("ReRT-Mux: elastic device memory, %d CUDA contexts, an arena of %zu MB each, %zu MB free",
                         rert_contexts, arena_bytes >> 20, rert::ElasticMemory::instance().device_free() >> 20);
     rert::CudaContextStats::instance().Start(std::vector<size_t>(rert_contexts, arena_bytes));
@@ -325,6 +349,7 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
 
 size_t MemoryManager::get_available_device_memory() const {
   auto avail_bytes = rmm::available_device_memory().first;
+  avail_bytes += rert::DevicePool::instance().free_bytes();  // ReRT-Mux: RERT_DEVICE_POOL, free in the pool
   if (!is_initialized_ || !use_pool_ || !tracker_.has_value()) {
     return avail_bytes;
   }

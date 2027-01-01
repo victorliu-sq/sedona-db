@@ -30,7 +30,8 @@ pub use predicate::GpuSpatialRelationPredicate;
 pub use sys::{
     rert_cache_clock, rert_cuda_contexts, rert_device_memory, rert_join_begin, rert_join_end,
     rert_join_enter, rert_probe_cache_drop_oldest, rert_probe_cache_oldest,
-    rert_set_cuda_context, rert_set_reuse_refine_bvh, GpuSpatialIndex, GpuSpatialRefiner,
+    rert_set_cuda_context, rert_set_kept_memory, rert_set_reuse_refine_bvh, GpuSpatialIndex,
+    GpuSpatialRefiner,
 };
 
 #[cfg(gpu_available)]
@@ -81,13 +82,24 @@ mod sys {
         unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertJoinBegin(join) }
     }
 
-    /// ReRT-Mux: a join ends: the most device bytes it held at one time, and those it still holds
-    pub fn rert_join_end(join: u64) -> (u64, u64) {
-        let (mut peak, mut held) = (0u64, 0u64);
+    /// ReRT-Mux: a join ends: the most device bytes it held at one time, those it still holds, and those of
+    /// them that are in the pool of working memory (RERT_DEVICE_POOL; they should be none)
+    pub fn rert_join_end(join: u64) -> (u64, u64, u64) {
+        let (mut peak, mut held, mut held_in_pool) = (0u64, 0u64, 0u64);
         unsafe {
-            crate::libgpuspatial_glue_bindgen::GpuSpatialRertJoinEnd(join, &mut peak, &mut held)
+            crate::libgpuspatial_glue_bindgen::GpuSpatialRertJoinEnd(
+                join,
+                &mut peak,
+                &mut held,
+                &mut held_in_pool,
+            )
         };
-        (peak, held)
+        (peak, held, held_in_pool)
+    }
+
+    /// ReRT-Mux: RERT_DEVICE_POOL, whether a cache will keep the index and the refiner this thread creates next
+    pub fn rert_set_kept_memory(kept: bool) {
+        unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertSetKeptMemory(kept) }
     }
 
     /// ReRT-Mux: this thread works for `join` from now on (0: for none)
@@ -293,9 +305,10 @@ mod sys {
         (0, 0, 0)
     }
     pub fn rert_join_begin(_join: u64) {}
-    pub fn rert_join_end(_join: u64) -> (u64, u64) {
-        (0, 0)
+    pub fn rert_join_end(_join: u64) -> (u64, u64, u64) {
+        (0, 0, 0)
     }
+    pub fn rert_set_kept_memory(_kept: bool) {}
     pub fn rert_join_enter(_join: u64) {}
     pub fn rert_cache_clock() -> u64 {
         0

@@ -226,6 +226,9 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
             pipeline_batches: self.gpu_options.pipeline_batches as u32,
         };
 
+        // ReRT-Mux: RERT_DEVICE_POOL, whether the cache will keep what is created next: the index and the refiner
+        // read this when they are created
+        sedona_libgpuspatial::rert_set_kept_memory(rert_build_side.is_some());
         let mut index = GpuSpatialIndex::try_new(&gpu_options).map_err(|e| {
             DataFusionError::Execution(format!("Failed to initialize GPU Index: {e:?}"))
         })?;
@@ -236,6 +239,7 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         let mut refiner = GpuSpatialRefiner::try_new(&gpu_options).map_err(|e| {
             DataFusionError::Execution(format!("Failed to initialize GPU Refiner: {e:?}"))
         })?;
+        sedona_libgpuspatial::rert_set_kept_memory(false);
 
         // Concat indexed batches into a single batch to reduce build time
         let total_rows: usize = self

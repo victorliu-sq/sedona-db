@@ -251,12 +251,16 @@ void GpuSpatialRertSetCudaContext(int slot);
 /** ReRT-Mux: RERT_DEVICE_ELASTIC (mem/rert_elastic_memory.hpp), for the scheduler of the joins.
  *  Memory: the free device memory when the library started (0: not started, or not elastic), the bytes taken from
  *  the device now, and those of them that joins which have begun and not ended hold.
- *  JoinBegin / JoinEnd: a join, by a number of the caller's; at its end the most bytes it held at one time and the
- *  bytes it still holds.  JoinEnter: the calling thread works for this join from now on (0: for none).
+ *  JoinBegin / JoinEnd: a join, by a number of the caller's; at its end the most bytes it held at one time, the
+ *  bytes it still holds, and those of them that are in the pool of RERT_DEVICE_POOL (mem/rert_device_pool.hpp; they
+ *  should be none).  JoinEnter: the calling thread works for this join from now on (0: for none).
+ *  SetKeptMemory: RERT_DEVICE_POOL, whether a cache will keep the index and the refiner the calling thread creates
+ *  next; their memory then comes from the driver and not from the pool of working memory.
  */
 void GpuSpatialRertMemory(uint64_t* device_free, uint64_t* in_use, uint64_t* in_use_of_running_joins);
 void GpuSpatialRertJoinBegin(uint64_t join);
-void GpuSpatialRertJoinEnd(uint64_t join, uint64_t* peak, uint64_t* held);
+void GpuSpatialRertJoinEnd(uint64_t join, uint64_t* peak, uint64_t* held, uint64_t* held_in_pool);
+void GpuSpatialRertSetKeptMemory(bool kept);
 void GpuSpatialRertJoinEnter(uint64_t join);
 
 /** ReRT-Mux: RERT_SCHEDULER reclaim, the caches give way to the joins (refine/rert_probe_geometries_cache.hpp).

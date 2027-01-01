@@ -29,6 +29,7 @@
 // original path, and so does a build side whose BVH would not fit (see RelateEngine::RertSharedRefineBVH).
 
 #include "gpuspatial/index/rert_sm_bvh.hpp"
+#include "gpuspatial/mem/rert_elastic_memory.hpp"
 #include "gpuspatial/rt/rt_engine.hpp"
 
 #include "rmm/cuda_stream_view.hpp"
@@ -63,6 +64,8 @@ struct RertRefineBvh {
   // Refinement calls of several partitions arrive at once: the first one builds, the others wait for it.
   std::mutex mutex;
   State state = State::kEmpty;
+  // RERT_DEVICE_POOL: a cache will keep the refiner, and this BVH with it (mem/rert_elastic_memory.hpp, KeptMemory)
+  bool kept = false;
   OptixTraversableHandle handle = 0;
   rmm::device_buffer bvh_buffer{0, rmm::cuda_stream_default};
   // 0 .. number of multi-polygons - 1 (the shader looks a multi-polygon's position up in it)

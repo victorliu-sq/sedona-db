@@ -28,6 +28,12 @@
 // returned.  The scheduler (rust/sedona-spatial-join-gpu/src/rert_scheduler) reads these counts: the peak of a
 // join is its estimate the next time, and the bytes that no running join holds are what the caches keep.
 //
+// RERT_DEVICE_POOL=<MB> (rert_device_pool.hpp): the blocks a join works in come from one pool of the process instead of
+// the driver.  They are counted here all the same ("elastic bytes" are then the bytes taken from the pool or from
+// the driver).  What is kept from one query to the next still comes from the driver: the thread that makes it says
+// so (KeptMemory), and a join's count of the pool bytes it still holds when it ends says whether that was said
+// everywhere (it should be 0).
+//
 // RERT_DEVICE_ELASTIC_WAIT_MS=<ms>: a cudaMalloc that fails waits for memory to be returned and tries again, for
 // at most that long in all (0 unless set: it fails at once).
 
@@ -62,6 +68,21 @@ class ElasticMemory {
     return join;
   }
 
+  /// RERT_DEVICE_POOL: whether what the calling thread takes now is kept from one query to the next (it comes from
+  /// the driver, not from the pool)
+  static bool& ThreadKept() {
+    static thread_local bool kept = false;
+    return kept;
+  }
+  /// RERT_DEVICE_POOL: whether the index and the refiner the calling thread creates next will be kept by a cache
+  /// (GpuSpatialRertSetKeptMemory)
+  static bool& NextKept() {
+    static thread_local bool kept = false;
+    return kept;
+  }
+  /// RERT_DEVICE_POOL: the bytes of the pool, all taken from the device when the library started
+  void SetPoolBytes(size_t bytes) { pool_bytes_ = bytes; }
+
   /// The free device memory once every context has its arena: what the elastic bytes can add up to
   void SetDeviceFree(size_t bytes) { device_free_ = bytes; }
   size_t device_free() const { return device_free_; }
@@ -80,7 +101,8 @@ class ElasticMemory {
   }
   /// The device says `free_now` bytes are free
   void Observe(size_t free_now) {
-    const size_t free = device_free_, used = in_use_;
+    // taken from the device by this account: the whole pool, and the blocks that did not come from it
+    const size_t free = device_free_, used = in_use_ - pool_in_use_ + pool_bytes_;
     outside_ = free > used + free_now ? free - used - free_now : 0;
   }
   size_t in_use() const { return in_use_; }
@@ -93,52 +115,62 @@ class ElasticMemory {
     joins_[join] = Join{};
   }
 
-  /// The most elastic bytes the join held at one time, and those it still holds (what it leaves in the caches)
-  void JoinEnd(uint64_t join, uint64_t* peak, uint64_t* held) {
+  /// The most elastic bytes the join held at one time, those it still holds (what it leaves in the caches), and
+  /// those of them that are in the pool (RERT_DEVICE_POOL: kept memory that was not said to be kept)
+  void JoinEnd(uint64_t join, uint64_t* peak, uint64_t* held, uint64_t* held_in_pool) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = joins_.find(join);
     if (it == joins_.end()) {
-      *peak = *held = 0;
+      *peak = *held = *held_in_pool = 0;
       return;
     }
     *peak = it->second.peak;
     *held = it->second.in_use;
+    *held_in_pool = it->second.pool_in_use;
     running_ -= it->second.in_use;
     joins_.erase(it);
   }
 
-  /// A block has been taken from the device
-  void Taken(void* p, size_t bytes) {
+  /// A block has been taken from the device, or from the pool (RERT_DEVICE_POOL)
+  void Taken(void* p, size_t bytes, bool from_pool = false) {
     const uint64_t join = ThreadJoin();
     std::lock_guard<std::mutex> lock(mutex_);
-    blocks_[p] = join;
+    blocks_[p] = Block{join, from_pool};
     in_use_ += bytes;
+    if (from_pool) pool_in_use_ += bytes;
     auto it = joins_.find(join);
     if (it != joins_.end()) {
+      if (from_pool) it->second.pool_in_use += bytes;
       it->second.in_use += bytes;
       if (it->second.in_use > it->second.peak) it->second.peak = it->second.in_use;
       running_ += bytes;
     }
   }
 
-  /// Whether `p` is a block taken from the device (then it is forgotten: the caller gives it back)
-  bool Given(void* p, size_t bytes) {
-    if (bytes < direct_bytes_ && small_direct_ == 0) return false;
+  /// Where the block `p` was taken from: kNot (an arena's), kDevice or kPool.  A block of the device or the pool is
+  /// forgotten: the caller gives it back.
+  enum From { kNot, kDevice, kPool };
+  From Given(void* p, size_t bytes) {
+    if (bytes < direct_bytes_ && small_direct_ == 0) return kNot;
+    bool from_pool = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       auto block = blocks_.find(p);
-      if (block == blocks_.end()) return false;
-      auto it = joins_.find(block->second);
+      if (block == blocks_.end()) return kNot;
+      from_pool = block->second.from_pool;
+      auto it = joins_.find(block->second.join);
       if (it != joins_.end()) {
         it->second.in_use -= bytes;
+        if (from_pool) it->second.pool_in_use -= bytes;
         running_ -= bytes;
       }
       blocks_.erase(block);
       in_use_ -= bytes;
+      if (from_pool) pool_in_use_ -= bytes;
       if (bytes < direct_bytes_) small_direct_--;
     }
     returned_.notify_all();
-    return true;
+    return from_pool ? kPool : kDevice;
   }
 
   /// A small block that its arena could not give is about to be taken from the device
@@ -166,6 +198,11 @@ class ElasticMemory {
   struct Join {
     size_t in_use = 0;
     size_t peak = 0;
+    size_t pool_in_use = 0;
+  };
+  struct Block {
+    uint64_t join = 0;
+    bool from_pool = false;
   };
   size_t arena_mb_ = 0;
   size_t direct_bytes_ = 0;
@@ -179,8 +216,24 @@ class ElasticMemory {
   std::atomic<size_t> waits_{0};
   std::mutex mutex_;
   std::condition_variable returned_;
-  std::unordered_map<void*, uint64_t> blocks_;
+  std::atomic<size_t> pool_bytes_{0};
+  std::atomic<size_t> pool_in_use_{0};
+  std::unordered_map<void*, Block> blocks_;
   std::unordered_map<uint64_t, Join> joins_;
+};
+
+/// RERT_DEVICE_POOL: while this lives (and `kept` is true), what the calling thread takes is kept from one query to
+/// the next and comes from the driver, not from the pool.
+struct KeptMemory {
+  explicit KeptMemory(bool kept) : before_(ElasticMemory::ThreadKept()) {
+    if (kept) ElasticMemory::ThreadKept() = true;
+  }
+  ~KeptMemory() { ElasticMemory::ThreadKept() = before_; }
+  KeptMemory(const KeptMemory&) = delete;
+  KeptMemory& operator=(const KeptMemory&) = delete;
+
+ private:
+  bool before_;
 };
 
 }  // namespace rert

@@ -38,8 +38,6 @@ use std::sync::Arc;
 use wkb::reader::Wkb;
 
 pub struct GPUSpatialIndex {
-    /// ReRT-Mux: RERT_SCHEDULER, this join's admission (rert_scheduler); the join is over when it is dropped
-    pub(crate) rert_ticket: Option<crate::rert_scheduler::RertJoinTicket>,
     pub(crate) schema: SchemaRef,
     /// GPU spatial index for performing GPU-accelerated filtering
     pub(crate) index: Arc<GpuSpatialIndex>,
@@ -58,6 +56,9 @@ pub struct GPUSpatialIndex {
     /// The last finished probe thread will produce the extra output batches for unmatched
     /// build side when running left-outer joins. See also [`report_probe_completed`].
     pub(crate) probe_threads_counter: AtomicUsize,
+    /// ReRT-Mux: RERT_SCHEDULER, this join's admission (rert_scheduler); the join is over when it is dropped.
+    /// The last field, so dropped last: the index and the refiner above give their device memory back first.
+    pub(crate) rert_ticket: Option<crate::rert_scheduler::RertJoinTicket>,
 }
 impl GPUSpatialIndex {
     pub fn empty(
