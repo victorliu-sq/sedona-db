@@ -62,8 +62,12 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <type_traits>
+#include <vector>
 
 namespace gpuspatial {
 namespace detail {
@@ -114,6 +118,47 @@ void RertSmForEach(const rmm::cuda_stream_view& stream, uint32_t n, F f) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+// A trial.  RERT_SM_REFINE_PULL=<blocks per SM> (0 or unset: off): the point x multi-polygon walk does not give
+// every pair a thread of its own.  It starts only as many blocks as that many per SM, and a thread takes the next
+// pair that nobody has taken (a counter on the device) until none is left.  With a thread per pair, a warp's
+// threads whose pairs are done wait for the warp's costliest pair, and a block's place on its SM is held until
+// its costliest pair is done; here a thread that is done goes on with another pair.  The number also sets how
+// many threads walk at once: an SM of an L4 holds 5 blocks of this kernel (86 registers a thread), so 5 and more
+// is all it holds, and 1 to 4 is fewer.
+inline unsigned RertSmRefinePull() {
+  static const unsigned blocks_per_sm = [] {
+    const char* value = std::getenv("RERT_SM_REFINE_PULL");
+    return value == nullptr ? 0u : static_cast<unsigned>(std::max(0, std::atoi(value)));
+  }();
+  return blocks_per_sm;
+}
+
+template <typename F>
+__global__ void RertSmPullKernel(uint32_t n, uint32_t* next, F f) {
+  while (true) {
+    const uint32_t i = atomicAdd(next, 1u);
+    if (i >= n) return;
+    f(i);
+  }
+}
+
+// f(i) for every i < n, by threads that take the next i.  Waits for the device before it returns (the counter
+// must outlive the kernel); the caller's RertSmRefineScope waits for the walk anyway.
+template <typename F>
+void RertSmForEachPulled(const rmm::cuda_stream_view& stream, uint32_t n, unsigned blocks_per_sm, F f) {
+  if (n == 0) return;
+  int device = 0, sms = 0;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+  const uint32_t blocks = std::min<uint32_t>((n + kRertSmBlock - 1) / kRertSmBlock,
+                                             static_cast<uint32_t>(sms) * blocks_per_sm);
+  rmm::device_uvector<uint32_t> next(1, stream);
+  CUDA_CHECK(cudaMemsetAsync(next.data(), 0, sizeof(uint32_t), stream.value()));
+  RertSmPullKernel<<<blocks, kRertSmBlock, 0, stream.value()>>>(n, next.data(), f);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaStreamSynchronize(stream.value()));
+}
+
 // How many threads share a pair in the polygon x polygon and polygon x multi-polygon kernels.  The shaders'
 // launch gives every pair shader_threads (THREADS_PER_PAIR, 32), of which a polygon of a few edges uses a few.
 // On the SMs the unused threads still have to be started, and with many pairs the kernel is far more threads
@@ -155,6 +200,8 @@ __device__ __noinline__ cuBQL::box3f RertSmRayBox(float x, float y, float z, flo
       next_float_from_double(static_cast<double>(x) + static_cast<double>(tmax), 1, 1), y, z);
   return box;
 }
+
+#include "relate/rert_sm_refine_counts.cuh"  // RERT_SM_REFINE_COUNTS, a diagnosis
 
 // point x polygon
 template <typename POINT_T, typename INDEX_T>
@@ -258,10 +305,10 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
 template <typename POINT_T, typename INDEX_T>
 void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& index,
                   const LaunchParamsPointMultiPolygonQuery<POINT_T, INDEX_T>& params) {
+  if (const char* counts = RertSmRefineCountsPath()) RertSmRefineCounts(stream, index, params, counts);
   const auto view = rert::SmViewOf(index);
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
-  RertSmForEach(
-      lease.stream(), static_cast<uint32_t>(params.query_size),
+  auto pair =
       [=] __device__(uint32_t i) {
         const auto& multi_polygons = params.multi_polygons;
         auto point_idx = params.query_point_ids[i];
@@ -362,7 +409,12 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
           }
         }
         if (!RERT_PASS_DISABLED(params)) const_cast<int&>(params.IMs[i]) = IM;
-      });
+      };
+  if (const unsigned pull = RertSmRefinePull()) {  // a trial: RERT_SM_REFINE_PULL
+    RertSmForEachPulled(lease.stream(), static_cast<uint32_t>(params.query_size), pull, pair);
+  } else {
+    RertSmForEach(lease.stream(), static_cast<uint32_t>(params.query_size), pair);
+  }
 }
 
 // polygon x polygon: num_threads threads share a pair, as the launch's second dimension does (how many:
