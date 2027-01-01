@@ -53,7 +53,7 @@ struct Entry {
     buffers: Vec<Buffer>,
     index: Arc<GpuSpatialIndex>,
     refiner: Arc<GpuSpatialRefiner>,
-    /// RERT_SCHEDULER_RECLAIM: when a join last found or stored it (a tick of rert_cache_clock)
+    /// RERT_SCHEDULER reclaim: when a join last found or stored it (a tick of rert_cache_clock)
     used: u64,
     /// RERT_SCHEDULER: the build side and the CUDA context the scheduler knows it by
     placed: Option<(RertBuildKey, usize)>,
@@ -194,7 +194,7 @@ impl BuildSide {
     }
 }
 
-/// RERT_SCHEDULER_RECLAIM (rert_scheduler/reclaim.rs): when the least recently used entry that no join holds was
+/// RERT_SCHEDULER reclaim (rert_scheduler/reclaim.rs): when the least recently used entry that no join holds was
 /// last used.  The entries of the build side `spare` are left alone.
 pub(crate) fn oldest_idle(spare: &RertBuildKey) -> Option<u64> {
     let cache = CACHE.lock();
@@ -205,7 +205,7 @@ pub(crate) fn oldest_idle(spare: &RertBuildKey) -> Option<u64> {
         .min()
 }
 
-/// RERT_SCHEDULER_RECLAIM: drops that entry, and with it the device memory of its index and its refiner.  Returns
+/// RERT_SCHEDULER reclaim: drops that entry, and with it the device memory of its index and its refiner.  Returns
 /// what the scheduler knows it by; None: there is no such entry.
 #[allow(clippy::type_complexity)]
 pub(crate) fn drop_oldest_idle(spare: &RertBuildKey) -> Option<Option<(RertBuildKey, usize)>> {

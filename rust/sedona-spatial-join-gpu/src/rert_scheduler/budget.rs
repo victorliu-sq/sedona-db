@@ -46,7 +46,7 @@ impl Budget {
         kept + self.reserved + estimate <= device_free / 100 * self.percent
     }
 
-    /// RERT_SCHEDULER_RECLAIM: whether the join would fit if the caches kept nothing.  If not, it waits for other
+    /// For the reclaim: whether the join would fit if the caches kept nothing.  If not, it waits for other
     /// joins to end, and dropping cached data would not let it in.
     pub(super) fn fits_without_caches(&self, estimate: u64) -> bool {
         let (device_free, _, _) = sedona_libgpuspatial::rert_device_memory();

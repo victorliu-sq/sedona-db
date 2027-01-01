@@ -95,19 +95,19 @@ mod sys {
         unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertJoinEnter(join) }
     }
 
-    /// ReRT-Mux: RERT_SCHEDULER_RECLAIM, the next tick of the clock of "last used" of the cached device data
+    /// ReRT-Mux: RERT_SCHEDULER reclaim, the next tick of the clock of "last used" of the cached device data
     pub fn rert_cache_clock() -> u64 {
         unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertCacheClock() }
     }
 
-    /// ReRT-Mux: RERT_SCHEDULER_RECLAIM, when the least recently used cached probe geometries that no refinement
+    /// ReRT-Mux: RERT_SCHEDULER reclaim, when the least recently used cached probe geometries that no refinement
     /// holds were last used (a tick of [rert_cache_clock]); None: there are none
     pub fn rert_probe_cache_oldest() -> Option<u64> {
         let tick = unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertProbeCacheOldest() };
         (tick != u64::MAX).then_some(tick)
     }
 
-    /// ReRT-Mux: RERT_SCHEDULER_RECLAIM, drops those and returns their device memory; false: there are none
+    /// ReRT-Mux: RERT_SCHEDULER reclaim, drops those and returns their device memory; false: there are none
     pub fn rert_probe_cache_drop_oldest() -> bool {
         unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertProbeCacheDropOldest() != 0 }
     }

@@ -30,7 +30,7 @@
 //! * `queue`: who goes first among the waiting joins.
 //! * `placement`: the CUDA context of a join (RERT_CUDA_CONTEXTS of them, all alike).
 //! * `estimate`: the device memory a join will need.
-//! * `reclaim`: RERT_SCHEDULER_RECLAIM=1, a join that would wait for memory first has cached data dropped.
+//! * `reclaim`: a join that would wait for memory first has cached data dropped.
 //!
 //! It needs RERT_DEVICE_ELASTIC (libgpuspatial mem/rert_elastic_memory.hpp): device memory that is taken when a
 //! join needs it and returned afterwards, in any context, and counted per join.  Without it the scheduler still
@@ -40,8 +40,8 @@
 //! <dir>/scheduler_joins.csv: ms since the first join when it was admitted, context, megabytes of its build side,
 //! whether it built its index (1) or found it (0), megabytes estimated, megabytes at its peak, megabytes it left
 //! behind (in the caches), ms it waited for admission, ms from admission to its end, the join's number.  The last
-//! three columns are RERT_SCHEDULER_RECLAIM's: the pieces of cached data dropped to let the join in, the megabytes
-//! that gave back, and the ms it took.
+//! three columns are the reclaim's: the pieces of cached data dropped to let the join in, the megabytes that gave
+//! back, and the ms it took.
 //! RERT_SCHEDULER_MAX_WAIT_MS (20000 unless set): a join that has waited this long is let in whatever the budget
 //! says, so that joins which wait for each other's memory do not wait for ever.
 
@@ -185,7 +185,7 @@ impl RertScheduler {
         let turn = state.queue.arrive();
         // what the join waited for, ms: another join's build of its build side, memory, an earlier join's turn
         let mut waited_for = [0u64; 3];
-        // RERT_SCHEDULER_RECLAIM: pieces of cached data dropped for this join, the bytes that gave back, ms it took
+        // the reclaim: pieces of cached data dropped for this join, the bytes that gave back, ms it took
         let mut reclaimed = (0u32, 0u64, 0u64);
         let (context, builds, estimate, recurring) = loop {
             let looked = Instant::now();
@@ -210,8 +210,8 @@ impl RertScheduler {
                 let estimate = state.estimate.of(&request, builds);
                 let running = state.placement.running_joins();
                 ready = state.budget.fits(estimate, running);
-                // ReRT-Mux: RERT_SCHEDULER_RECLAIM, the caches give way to a join that would wait for memory
-                if !ready && !overdue && reclaim::on() {
+                // the caches give way to a join that would wait for memory (reclaim.rs)
+                if !ready && !overdue {
                     let kept = state.budget.account().0;
                     let dropped = reclaim::make_room(&mut *state, &request, estimate);
                     if dropped > 0 {
@@ -309,7 +309,7 @@ impl RertJoinTicket {
     }
 
     /// What the scheduler knows the join's build side by, and the join's context: for the cache that keeps its
-    /// index (RERT_SCHEDULER_RECLAIM).  None: a build side no other join can have.
+    /// index (reclaim.rs).  None: a build side no other join can have.
     pub(crate) fn placed(&self) -> Option<(RertBuildKey, usize)> {
         self.recurring.then_some((self.build_key, self.context))
     }

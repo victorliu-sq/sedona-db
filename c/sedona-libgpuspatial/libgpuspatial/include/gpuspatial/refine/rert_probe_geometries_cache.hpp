@@ -33,9 +33,9 @@
 // kept.
 // RERT_CACHE_INDEX_LOG in the environment: one line on stderr per refinement (hit, miss, full or bypass).
 //
-// RERT_SCHEDULER_RECLAIM (rust/sedona-spatial-join-gpu/src/rert_scheduler/reclaim.rs): the scheduler of the joins
-// drops entries, the least recently used one that no refinement holds first, when a join would wait for device
-// memory (Oldest, DropOldest).  Without it entries are never dropped.  The CUDA stream an entry's memory was taken
+// RERT_SCHEDULER (rust/sedona-spatial-join-gpu/src/rert_scheduler/reclaim.rs): the scheduler of the joins drops
+// entries, the least recently used one that no refinement holds first, when a join would wait for device memory
+// (Oldest, DropOldest).  Without the scheduler entries are never dropped.  The CUDA stream an entry's memory was taken
 // on may be gone by then (it is the refiner's), and returning memory on a stream that is gone crashes, so a dropped
 // entry is cleared on the calling thread's own stream, which is always there.
 
@@ -156,7 +156,7 @@ class RertProbeGeometriesCache {
     return true;
   }
 
-  // RERT_SCHEDULER_RECLAIM: when the least recently used entry that no refinement holds was last used (a tick of
+  // RERT_SCHEDULER reclaim: when the least recently used entry that no refinement holds was last used (a tick of
   // RertCacheClockTick); kNone: there is no such entry.
   uint64_t Oldest() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -168,7 +168,7 @@ class RertProbeGeometriesCache {
     return oldest;
   }
 
-  // RERT_SCHEDULER_RECLAIM: drops that entry and returns its device memory; false: there is none.
+  // RERT_SCHEDULER reclaim: drops that entry and returns its device memory; false: there is none.
   bool DropOldest() {
     std::shared_ptr<GEOMS_T> geoms;
     int cuda_context = 0;

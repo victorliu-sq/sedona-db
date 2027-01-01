@@ -130,7 +130,7 @@ impl Placement {
         }
     }
 
-    /// RERT_SCHEDULER_RECLAIM: the cache of `context` has dropped the build side (reclaim.rs).
+    /// The reclaim: the cache of `context` has dropped the build side (reclaim.rs).
     pub(super) fn evicted(&mut self, key: &RertBuildKey, context: usize) {
         if let Some(holders) = self.resident.get_mut(key) {
             if super::shared_device_data() {

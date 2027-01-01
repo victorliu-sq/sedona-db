@@ -564,15 +564,15 @@ void RTSpatialRefiner::buildIndicesMap(rmm::cuda_stream_view stream, INDEX_IT in
 // ReRT-Mux
 void RertSetReuseRefineBvh(bool enable) { RertReuseRefineBvhSwitch().store(enable); }
 
-// ReRT-Mux: RERT_SCHEDULER_RECLAIM (rert_probe_geometries_cache.hpp)
+// ReRT-Mux: RERT_SCHEDULER reclaim (rert_probe_geometries_cache.hpp)
 uint64_t RertCacheClock() { return RertCacheClockTick(); }
 
-// ReRT-Mux: RERT_SCHEDULER_RECLAIM
+// ReRT-Mux: RERT_SCHEDULER reclaim
 uint64_t RertProbeGeometriesOldest() {
   return RertProbeGeometriesCache<RTSpatialRefiner::rert_probe_geometries_t>::instance().Oldest();
 }
 
-// ReRT-Mux: RERT_SCHEDULER_RECLAIM
+// ReRT-Mux: RERT_SCHEDULER reclaim
 bool RertProbeGeometriesDropOldest() {
   return RertProbeGeometriesCache<RTSpatialRefiner::rert_probe_geometries_t>::instance().DropOldest();
 }

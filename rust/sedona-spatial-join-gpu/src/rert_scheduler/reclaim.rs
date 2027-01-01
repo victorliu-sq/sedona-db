@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! ReRT-Mux, RERT_SCHEDULER_RECLAIM=1: the caches give way to the joins.
+//! ReRT-Mux, the scheduler's reclaim: the caches give way to the joins.
 //!
-//! What the caches keep on the device counts against the memory budget (budget.rs), and without this file it is
-//! never given back: a join that does not fit waits in `admit` although the memory it waits for holds data nobody
-//! is using.  With the switch, a join that would wait for memory first has cached data dropped, one piece at a
-//! time, until it fits.  Only when nothing is left to drop does it wait.
+//! What the caches keep on the device counts against the memory budget (budget.rs).  If it were never given back,
+//! a join that does not fit would wait in `admit` although the memory it waits for holds data nobody is using.
+//! So a join that would wait for memory first has cached data dropped, one piece at a time, until it fits.  Only
+//! when nothing is left to drop does it wait.
 //!
 //! * A piece is one entry of the index cache (rert_cache_index_gpu.rs: the index and the refiner of a build side
 //!   in one CUDA context) or one entry of the probe geometry cache (libgpuspatial
@@ -32,14 +32,7 @@
 //! * No size of a piece is needed: the device memory is counted as it is returned, so after every piece the budget
 //!   says whether the join fits now.
 
-use std::sync::LazyLock;
-
 use super::{RertJoinRequest, State};
-
-pub(super) fn on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| super::env_number("RERT_SCHEDULER_RECLAIM", 0) > 0);
-    *ON
-}
 
 /// Drops cached data until a join of `estimate` bytes fits or nothing is left to drop.  Returns the pieces
 /// dropped.  The caller holds the scheduler's state, so no join is admitted meanwhile.
