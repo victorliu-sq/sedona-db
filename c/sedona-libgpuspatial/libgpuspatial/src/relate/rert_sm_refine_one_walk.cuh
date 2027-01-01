@@ -37,7 +37,8 @@
 // Included by relate/rert_sm_refine.cuh, inside namespace gpuspatial::detail.
 
 // 1: on.  Two more values only take a part of the work away to time the rest (a diagnosis; the answers are then
-// wrong): 2: the segments of the boxes are not tested; 3: the tree is not walked.
+// wrong): 2: the segments of the boxes are not tested; 3: the tree is not walked; 4: a pair only reads its two
+// ids; 5: and finds its multi-polygon among the unique ones; 6: and reads its point.
 inline int RertSmRefineOneWalkMode() {
   static const int mode = [] {
     const char* value = std::getenv("RERT_SM_REFINE_ONE_WALK");
@@ -57,10 +58,23 @@ void RertSmRefineOneWalkLaunch(const rmm::cuda_stream_view& stream, const rert::
     const auto& multi_polygons = params.multi_polygons;
     auto point_idx = params.query_point_ids[i];
     auto multi_polygon_idx = params.query_multi_polygon_ids[i];
+    if (mode == 4) {
+      const_cast<int&>(params.IMs[i]) = static_cast<int>(point_idx ^ multi_polygon_idx);
+      return;
+    }
 
     auto it = thrust::lower_bound(thrust::seq, params.uniq_multi_polygon_ids.begin(),
                                   params.uniq_multi_polygon_ids.end(), multi_polygon_idx);
     uint32_t reordered_multi_polygon_idx = thrust::distance(params.uniq_multi_polygon_ids.begin(), it);
+    if (mode == 5 || mode == 6) {
+      int out = static_cast<int>(reordered_multi_polygon_idx);
+      if (mode == 6 && !params.points.empty()) {
+        const auto& p = params.points[point_idx];
+        out += static_cast<int>(p.x() + p.y());
+      }
+      const_cast<int&>(params.IMs[i]) = out;
+      return;
+    }
 
     auto handle_point = [&](const POINT_T& p, int& IM) -> bool {
       const auto& multi_polygon = multi_polygons[multi_polygon_idx];
