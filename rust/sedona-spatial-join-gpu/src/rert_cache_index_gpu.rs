@@ -23,9 +23,10 @@
 //! (the partitions of the build side arrive in a different order in every query).  On a hit the builder skips
 //! the conversion of the geometries, their transfer to the GPU and the BVH build, and only works out where each
 //! cached geometry is in this query's batches.  The cache lives in this process and keeps GPU memory: the
-//! entries stay on the device until their table is gone or they are pushed out by newer ones.
+//! entries stay on the device until their table is gone (rert_cache_buffers.rs) or they are pushed out by newer
+//! ones, or, with RERT_SCHEDULER, by a join that needs the memory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use arrow::buffer::Buffer;
@@ -49,8 +50,8 @@ struct Entry {
     settings: String,
     /// geometry -> its position in the refiner and in the index (the "data id")
     data_ids: HashMap<GeometryId, u32>,
-    /// Keep the geometries' buffers, and with them their addresses, alive.
-    buffers: Vec<Buffer>,
+    /// What rert_cache_buffers.rs keeps the geometries' buffers, and with them their addresses, alive by.
+    allocations: Vec<usize>,
     index: Arc<GpuSpatialIndex>,
     refiner: Arc<GpuSpatialRefiner>,
     /// RERT_SCHEDULER reclaim: when a join last found or stored it (a tick of rert_cache_clock)
@@ -128,9 +129,9 @@ impl BuildSide {
     pub(crate) fn lookup(
         &self,
     ) -> Option<(Arc<GpuSpatialIndex>, Arc<GpuSpatialRefiner>, Vec<(i32, i32)>)> {
+        // entries whose buffers nobody but the caches holds any more: their table is gone
+        crate::rert_cache_buffers::drop_gone_without_scheduler();
         let mut cache = CACHE.lock();
-        // entries whose buffers nobody but the cache holds any more: their table is gone
-        cache.retain(|e| e.buffers.iter().all(|b| b.strong_count() > 1));
         for entry in cache.iter_mut() {
             if entry.settings != self.settings || entry.data_ids.len() != self.ids.len() {
                 continue;
@@ -178,6 +179,7 @@ impl BuildSide {
             .enumerate()
             .map(|(data_id, id)| (id, data_id as u32))
             .collect();
+        let allocations = self.buffers.iter().map(crate::rert_cache_buffers::keep).collect();
         let mut cache = CACHE.lock();
         // ReRT-Mux: with RERT_SCHEDULER what the entries hold on the device is the scheduler's to give and take:
         // its reclaim drops the entry used least recently when a join needs the memory, and it knows of every
@@ -191,13 +193,36 @@ impl BuildSide {
         cache.push(Entry {
             settings: self.settings,
             data_ids,
-            buffers: self.buffers,
+            allocations,
             index: Arc::clone(index),
             refiner: Arc::clone(refiner),
             used: sedona_libgpuspatial::rert_cache_clock(),
             placed,
         });
     }
+}
+
+/// Entries taken out of the cache; dropping them releases their indexes and refiners on the device.
+pub(crate) struct Dropped(Vec<Entry>);
+
+impl Dropped {
+    /// What the scheduler knows the entries by (RertJoinTicket::placed).  Consumes, and so releases, them.
+    pub(crate) fn placed(self) -> Vec<(RertBuildKey, usize)> {
+        self.0.iter().filter_map(|entry| entry.placed).collect()
+    }
+}
+
+/// rert_cache_buffers.rs: the entries with a geometry in one of the allocations `gone` are taken out.
+pub(crate) fn forget(gone: &HashSet<usize>) -> Dropped {
+    let mut cache = CACHE.lock();
+    let (dropped, left): (Vec<Entry>, Vec<Entry>) = cache
+        .drain(..)
+        .partition(|entry| entry.allocations.iter().any(|allocation| gone.contains(allocation)));
+    *cache = left;
+    if *LOG && !dropped.is_empty() {
+        eprintln!("rert_cache_index_gpu dropped {} entries whose data is gone", dropped.len());
+    }
+    Dropped(dropped)
 }
 
 /// RERT_SCHEDULER reclaim (rert_scheduler/reclaim.rs): when the least recently used entry that no join holds was

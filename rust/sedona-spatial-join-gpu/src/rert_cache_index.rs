@@ -24,14 +24,13 @@
 //! * `gpu.rert_cache_index_reuse_bb`: the bounding box of a geometry is computed once and found again by the
 //!   address and length of the geometry's WKB bytes.
 //!
-//! The cache lives in host memory, one per process.  It holds a reference to every data buffer it has boxes
-//! for, so an address cannot be given to other data while its boxes are cached; once the cache is the only one
-//! left holding a buffer (the table is gone), the buffer and its boxes are dropped.
+//! The cache lives in host memory, one per process.  Every data buffer it has boxes for is kept alive
+//! (rert_cache_buffers.rs), so an address cannot be given to other data while its boxes are cached; once nothing
+//! else holds a buffer (the table is gone), the buffer and its boxes are dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use arrow::buffer::Buffer;
 use arrow_array::{Array, ArrayRef, BinaryViewArray};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion_common::Result;
@@ -50,8 +49,8 @@ const LONGEST_UNCACHED_WKB: u32 = 21;
 
 /// The boxes of the geometries stored in one data buffer.
 struct BufferBoxes {
-    /// Keeps the buffer, and with it the addresses of its geometries, alive.
-    buffer: Buffer,
+    /// What rert_cache_buffers.rs keeps the buffer, and with it the addresses of its geometries, alive by.
+    allocation: usize,
     /// (offset of the geometry in the buffer, length in bytes) -> its box
     boxes: HashMap<(u32, u32), Bounds2D>,
 }
@@ -94,10 +93,11 @@ fn lookup(array: &BinaryViewArray) -> Option<Vec<Bounds2D>> {
 
 /// Remember the boxes that were just computed for `array`.
 fn insert(array: &BinaryViewArray, rects: &[Bounds2D]) {
-    let mut cache = CACHE.write();
-    // buffers nobody but the cache holds any more: their table is gone
-    cache.retain(|_, entry| entry.buffer.strong_count() > 1);
+    // buffers nobody but the caches holds any more: their table is gone
+    crate::rert_cache_buffers::drop_gone_without_scheduler();
     let buffers = array.data_buffers();
+    let allocations: Vec<usize> = buffers.iter().map(crate::rert_cache_buffers::keep).collect();
+    let mut cache = CACHE.write();
     for (row, view) in array.views().iter().enumerate() {
         if array.is_null(row) {
             continue;
@@ -112,12 +112,17 @@ fn insert(array: &BinaryViewArray, rects: &[Bounds2D]) {
         cache
             .entry(buffer.as_ptr() as usize)
             .or_insert_with(|| BufferBoxes {
-                buffer: buffer.clone(),
+                allocation: allocations[buffer_index],
                 boxes: HashMap::new(),
             })
             .boxes
             .insert((offset, len), rects[row].clone());
     }
+}
+
+/// rert_cache_buffers.rs: the boxes of the geometries in the allocations `gone` are dropped.
+pub(crate) fn forget(gone: &HashSet<usize>) {
+    CACHE.write().retain(|_, entry| !gone.contains(&entry.allocation));
 }
 
 /// True if the cache is not meant for this array: its first geometry is a point (or shorter).

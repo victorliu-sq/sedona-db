@@ -48,6 +48,12 @@ impl Estimate {
         }
     }
 
+    /// The build side is gone for good (its data was freed): nothing will ask for it again.
+    pub(super) fn forget(&mut self, key: &RertBuildKey) {
+        self.peak.remove(&(*key, true));
+        self.peak.remove(&(*key, false));
+    }
+
     pub(super) fn learn(&mut self, key: &RertBuildKey, built: bool, peak: u64) {
         let known = self.peak.entry((*key, built)).or_insert(0);
         *known = (*known).max(peak);

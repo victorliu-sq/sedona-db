@@ -181,9 +181,27 @@ impl RertScheduler {
         GLOBAL.as_ref()
     }
 
+    /// The caches drop what they keep for build sides whose data is gone (rert_cache_buffers.rs: no query can
+    /// find them again), and the scheduler strikes them from its records.  Done before a join is admitted and
+    /// when a join ends, with nothing locked while the device memory is released.
+    fn sweep_caches(&self) {
+        let dropped = crate::rert_cache_buffers::drop_gone();
+        if dropped.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        for (key, context) in dropped {
+            state.placement.evicted(&key, context);
+            state.estimate.forget(&key);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
     /// Admission of a join: returns when the join may start, with its CUDA context.
     pub(crate) fn admit(&'static self, request: RertJoinRequest) -> RertJoinTicket {
         let arrived = Instant::now();
+        self.sweep_caches();
         let mut state = self.state.lock();
         let turn = state.queue.arrive();
         // what the join waited for, ms: another join's build of its build side, memory, an earlier join's turn
@@ -434,6 +452,7 @@ impl Drop for RertJoinTicket {
         state.estimate.learn(&self.build_key, built, peak);
         drop(state);
         self.scheduler.changed.notify_all();
+        self.scheduler.sweep_caches();
         if let Some(record) = &self.scheduler.record {
             let mb = |bytes: u64| bytes as f64 / 1048576.0;
             let _ = writeln!(

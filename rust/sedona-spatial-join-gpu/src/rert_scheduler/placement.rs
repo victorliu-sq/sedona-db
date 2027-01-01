@@ -156,6 +156,9 @@ impl Placement {
             } else {
                 holders.retain(|c| *c != context);
             }
+            if holders.is_empty() {
+                self.resident.remove(key);
+            }
         }
     }
 
@@ -204,6 +207,9 @@ impl Placement {
             if let Some(at) = contexts.iter().position(|c| *c == context) {
                 contexts.remove(at);
             }
+            if contexts.is_empty() {
+                self.promised.remove(key);
+            }
         }
     }
 
@@ -211,6 +217,9 @@ impl Placement {
         if let Some(building) = self.building.get_mut(key) {
             if let Some(at) = building.iter().position(|c| *c == context) {
                 building.remove(at);
+            }
+            if building.is_empty() {
+                self.building.remove(key);
             }
         }
     }
