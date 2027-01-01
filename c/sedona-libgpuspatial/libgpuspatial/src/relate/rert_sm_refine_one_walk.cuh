@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 #pragma once
-// ReRT-Mux: a trial.  RERT_SM_REFINE_ONE_WALK=1: the point x multi-polygon walk on the SMs
-// (relate/rert_sm_refine.cuh) walks the tree once per pair, not once per part of the multi-polygon.
+// ReRT-Mux: the point x multi-polygon walk on the SMs (relate/rert_sm_refine.cuh) walks the tree once per pair,
+// not once per part of the multi-polygon.  On unless RERT_SM_REFINE_ONE_WALK=0, which walks once per part as the
+// library's shader does.
 //
 // The kernel of rert_sm_refine.cuh, like the shader it replaces, takes the parts of the pair's multi-polygon one
 // after the other and walks the tree for each (and once more for every hole it has to look at), with a box on
@@ -36,13 +37,13 @@
 //
 // Included by relate/rert_sm_refine.cuh, inside namespace gpuspatial::detail.
 
-// 1: on.  Two more values only take a part of the work away to time the rest (a diagnosis; the answers are then
-// wrong): 2: the segments of the boxes are not tested; 3: the tree is not walked; 4: a pair only reads its two
-// ids; 5: and finds its multi-polygon among the unique ones; 6: and reads its point.
+// Unset or 1: on; 0: off.  More values only take a part of the work away to time the rest (a diagnosis; the
+// answers are then wrong): 2: the segments of the boxes are not tested; 3: the tree is not walked; 4: a pair
+// only reads its two ids; 5: and finds its multi-polygon among the unique ones; 6: and reads its point.
 inline int RertSmRefineOneWalkMode() {
   static const int mode = [] {
     const char* value = std::getenv("RERT_SM_REFINE_ONE_WALK");
-    return value == nullptr ? 0 : std::atoi(value);
+    return value == nullptr ? 1 : std::atoi(value);
   }();
   return mode;
 }

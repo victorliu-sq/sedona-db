@@ -319,7 +319,7 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
 
   std::optional<rert::LaunchStats::Step> rert_stats;  // ReRT-Mux: RERT_LAUNCH_STATS
   rert_stats.emplace("eval.sort", stream.value());
-  // ReRT-Mux: a trial, RERT_SM_REFINE_ORDER: also by where the point is in the multi-polygon
+  // ReRT-Mux: RERT_SM_REFINE_ORDER: also by where the point is in the multi-polygon
   if (!detail::RertSmRefineOrderPairs(stream, point_array, multi_poly_array, point_ids, multi_poly_ids))
   // Sort by polygon id
   thrust::sort(rmm::exec_policy_nosync(stream), zip_begin, zip_end,

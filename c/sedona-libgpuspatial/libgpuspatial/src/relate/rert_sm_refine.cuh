@@ -309,7 +309,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   if (const char* counts = RertSmRefineCountsPath()) RertSmRefineCounts(stream, index, params, counts);
   const auto view = rert::SmViewOf(index);
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
-  if (RertSmRefineOneWalk()) {  // a trial: RERT_SM_REFINE_ONE_WALK
+  if (RertSmRefineOneWalk()) {  // RERT_SM_REFINE_ONE_WALK, on unless 0
     RertSmRefineOneWalkLaunch(lease.stream(), view, params);
     return;
   }

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 #pragma once
-// ReRT-Mux: a trial.  RERT_SM_REFINE_ORDER=1|2: the order of the pairs of a point x multi-polygon refinement.
+// ReRT-Mux: the order of the pairs of a point x multi-polygon refinement, RERT_SM_REFINE_ORDER=0|1|2 (unset: 1).
 //
 // The library sorts the pairs by multi-polygon (relate_rt.cu), and within a multi-polygon they stay in the order
 // the filter found them, which says nothing about where the points are.  The threads of a warp then walk to
@@ -25,7 +25,9 @@
 // the threads of a warp read the same nodes and the same segments:
 //   1  by the point's cell on a Z-order curve (a 65536 x 65536 grid over the box of the multi-polygon)
 //   2  by the point's row and then its column in that grid
-// Only the order of the pairs changes; every pair is evaluated as before.
+//   0  as the library comes
+// Only the order of the pairs changes; every pair is evaluated as before.  The pairs are sorted before the
+// refinement goes to the RT cores or to the SMs, so the order is that of both.
 //
 // Included by relate/relate_rt.cu.
 #include "gpuspatial/geom/multi_polygon.hpp"
@@ -47,7 +49,7 @@ namespace detail {
 inline int RertSmRefineOrder() {
   static const int order = [] {
     const char* value = std::getenv("RERT_SM_REFINE_ORDER");
-    return value == nullptr ? 0 : std::atoi(value);
+    return value == nullptr ? 1 : std::atoi(value);
   }();
   return order;
 }
