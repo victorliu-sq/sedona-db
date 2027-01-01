@@ -175,6 +175,19 @@ target_compile_options(gpuspatial
                                -DGPUSPATIAL_LOG_ACTIVE_LEVEL=RAPIDS_LOGGER_LOG_LEVEL_${LIBGPUSPATIAL_LOGGING_LEVEL}
 )
 
+# ReRT-Mux: a trial.  RERT_SM_MAXRREGCOUNT=<n> (0, the default: no limit) compiles the kernels of relate_rt.cu,
+# among them the refinement walks on the SMs (relate/rert_sm_refine.cuh), with at most n registers a thread.  A
+# walk takes 86 without it, so that an SM of an L4 holds 5 of its blocks of 128 threads (20 of its 48 warps);
+# with fewer registers a thread an SM holds more threads, and the compiler keeps what no longer fits in memory.
+set(RERT_SM_MAXRREGCOUNT
+    "0"
+    CACHE STRING "ReRT-Mux trial: the most registers a thread of the kernels of relate_rt.cu (0: no limit)")
+if(RERT_SM_MAXRREGCOUNT GREATER 0)
+  set_source_files_properties(src/relate/relate_rt.cu
+                              PROPERTIES COMPILE_OPTIONS "--maxrregcount=${RERT_SM_MAXRREGCOUNT}")
+  message(STATUS "ReRT-Mux: relate_rt.cu with --maxrregcount=${RERT_SM_MAXRREGCOUNT}")
+endif()
+
 if(GPUSPATIAL_MARKERS)
   target_compile_definitions(gpuspatial PUBLIC GPUSPATIAL_MARKERS)
 endif()

@@ -104,6 +104,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIBGPUSPATIAL_LOGGING_LEVEL");
     println!("cargo:rerun-if-env-changed=GPUSPATIAL_PROFILING");
     println!("cargo:rerun-if-env-changed=GPUSPATIAL_MARKERS");
+    println!("cargo:rerun-if-env-changed=RERT_SM_MAXRREGCOUNT"); // ReRT-Mux
     println!("cargo::rustc-check-cfg=cfg(gpu_available)");
 
     // Check if gpu feature is enabled
@@ -190,6 +191,11 @@ fn main() {
                     Ok("ON") | Ok("on") | Ok("1") => "ON",
                     _ => "OFF",
                 },
+            )
+            // ReRT-Mux: a trial, see libgpuspatial/CMakeLists.txt
+            .define(
+                "RERT_SM_MAXRREGCOUNT",
+                env::var("RERT_SM_MAXRREGCOUNT").unwrap_or_else(|_| "0".to_string()),
             )
             .define("SPDLOG_FMT_EXTERNAL", "OFF") // Prevent spdlog from using external fmt library
             .build();
