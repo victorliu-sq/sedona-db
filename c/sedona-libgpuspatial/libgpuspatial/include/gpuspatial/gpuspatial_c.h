@@ -258,6 +258,16 @@ void GpuSpatialRertMemory(uint64_t* device_free, uint64_t* in_use, uint64_t* in_
 void GpuSpatialRertJoinBegin(uint64_t join);
 void GpuSpatialRertJoinEnd(uint64_t join, uint64_t* peak, uint64_t* held);
 void GpuSpatialRertJoinEnter(uint64_t join);
+
+/** ReRT-Mux: RERT_SCHEDULER_RECLAIM, the caches give way to the joins (refine/rert_probe_geometries_cache.hpp).
+ *  CacheClock: the next tick of the clock of "last used" of the cached device data (SedonaDB's index cache uses the
+ *  same clock).  ProbeCacheOldest: when the least recently used cached probe geometries that no refinement holds
+ *  were last used (UINT64_MAX: there are none).  ProbeCacheDropOldest: drops them and returns their device memory
+ *  (0: there are none).
+ */
+uint64_t GpuSpatialRertCacheClock(void);
+uint64_t GpuSpatialRertProbeCacheOldest(void);
+int GpuSpatialRertProbeCacheDropOldest(void);
 #ifdef __cplusplus
 }
 #endif

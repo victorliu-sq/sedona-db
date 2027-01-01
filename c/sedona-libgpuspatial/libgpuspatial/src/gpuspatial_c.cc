@@ -540,6 +540,21 @@ void GpuSpatialRertJoinEnd(uint64_t join, uint64_t* peak, uint64_t* held) {
 // ReRT-Mux
 void GpuSpatialRertJoinEnter(uint64_t join) { gpuspatial::rert::ElasticMemory::ThreadJoin() = join; }
 
+// ReRT-Mux: RERT_SCHEDULER_RECLAIM
+uint64_t GpuSpatialRertCacheClock(void) { return gpuspatial::RertCacheClock(); }
+
+// ReRT-Mux: RERT_SCHEDULER_RECLAIM
+uint64_t GpuSpatialRertProbeCacheOldest(void) { return gpuspatial::RertProbeGeometriesOldest(); }
+
+// ReRT-Mux: RERT_SCHEDULER_RECLAIM
+int GpuSpatialRertProbeCacheDropOldest(void) {
+  try {
+    return gpuspatial::RertProbeGeometriesDropOldest() ? 1 : 0;
+  } catch (...) {
+    return 0;
+  }
+}
+
 // ReRT-Mux
 void GpuSpatialRertSetReuseRefineBvh(bool enable) {
   gpuspatial::RertSetReuseRefineBvh(enable);

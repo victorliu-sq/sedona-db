@@ -63,6 +63,9 @@ class RTSpatialRefiner : public SpatialRefiner {
                 "Box<Point<float, 2>> size mismatch!");
 
  public:
+  // ReRT-Mux: the probe side's geometries on the device, as rert_probe_geometries_cache.hpp keeps them
+  using rert_probe_geometries_t = dev_geometries_t;
+
   struct IndicesMap {
     // Sorted unique original indices
     std::vector<uint32_t> h_uniq_indices;

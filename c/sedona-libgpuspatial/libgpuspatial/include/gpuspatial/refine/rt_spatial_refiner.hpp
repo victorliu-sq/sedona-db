@@ -59,4 +59,12 @@ std::unique_ptr<SpatialRefiner> CreateRTSpatialRefiner(
 // (gpu.rert_cache_index_reuse_refine_bvh, see relate/rert_refine_bvh.hpp)
 void RertSetReuseRefineBvh(bool enable);
 
+// ReRT-Mux: RERT_SCHEDULER_RECLAIM, the caches give way to the joins (refine/rert_probe_geometries_cache.hpp).
+// RertCacheClock: the next tick of the clock of "last used" of the cached device data.  RertProbeGeometriesOldest:
+// when the least recently used cached probe geometries that no refinement holds were last used (UINT64_MAX: there
+// are none).  RertProbeGeometriesDropOldest: drops them and returns their device memory (false: there are none).
+uint64_t RertCacheClock();
+uint64_t RertProbeGeometriesOldest();
+bool RertProbeGeometriesDropOldest();
+
 }  // namespace gpuspatial

@@ -130,6 +130,18 @@ impl Placement {
         }
     }
 
+    /// RERT_SCHEDULER_RECLAIM: the cache of `context` has dropped the build side (reclaim.rs).
+    pub(super) fn evicted(&mut self, key: &RertBuildKey, context: usize) {
+        if let Some(holders) = self.resident.get_mut(key) {
+            if super::shared_device_data() {
+                // one copy for all contexts: it is gone for all of them
+                holders.clear();
+            } else {
+                holders.retain(|c| *c != context);
+            }
+        }
+    }
+
     pub(super) fn finished(&mut self, key: &RertBuildKey, context: usize) {
         self.running[context] = self.running[context].saturating_sub(1);
         self.forget_building(key, context);

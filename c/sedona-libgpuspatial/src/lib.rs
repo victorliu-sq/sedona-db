@@ -28,9 +28,9 @@ pub use error::GpuSpatialError;
 pub use options::GpuSpatialOptions;
 pub use predicate::GpuSpatialRelationPredicate;
 pub use sys::{
-    rert_cuda_contexts, rert_device_memory, rert_join_begin, rert_join_end, rert_join_enter,
-    rert_set_cuda_context, rert_set_reuse_refine_bvh, GpuSpatialIndex,
-    GpuSpatialRefiner,
+    rert_cache_clock, rert_cuda_contexts, rert_device_memory, rert_join_begin, rert_join_end,
+    rert_join_enter, rert_probe_cache_drop_oldest, rert_probe_cache_oldest,
+    rert_set_cuda_context, rert_set_reuse_refine_bvh, GpuSpatialIndex, GpuSpatialRefiner,
 };
 
 #[cfg(gpu_available)]
@@ -93,6 +93,23 @@ mod sys {
     /// ReRT-Mux: this thread works for `join` from now on (0: for none)
     pub fn rert_join_enter(join: u64) {
         unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertJoinEnter(join) }
+    }
+
+    /// ReRT-Mux: RERT_SCHEDULER_RECLAIM, the next tick of the clock of "last used" of the cached device data
+    pub fn rert_cache_clock() -> u64 {
+        unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertCacheClock() }
+    }
+
+    /// ReRT-Mux: RERT_SCHEDULER_RECLAIM, when the least recently used cached probe geometries that no refinement
+    /// holds were last used (a tick of [rert_cache_clock]); None: there are none
+    pub fn rert_probe_cache_oldest() -> Option<u64> {
+        let tick = unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertProbeCacheOldest() };
+        (tick != u64::MAX).then_some(tick)
+    }
+
+    /// ReRT-Mux: RERT_SCHEDULER_RECLAIM, drops those and returns their device memory; false: there are none
+    pub fn rert_probe_cache_drop_oldest() -> bool {
+        unsafe { crate::libgpuspatial_glue_bindgen::GpuSpatialRertProbeCacheDropOldest() != 0 }
     }
 
     /// Handles initialization of the GPU runtime.
@@ -280,6 +297,15 @@ mod sys {
         (0, 0)
     }
     pub fn rert_join_enter(_join: u64) {}
+    pub fn rert_cache_clock() -> u64 {
+        0
+    }
+    pub fn rert_probe_cache_oldest() -> Option<u64> {
+        None
+    }
+    pub fn rert_probe_cache_drop_oldest() -> bool {
+        false
+    }
 
     pub struct GpuSpatialIndex;
     pub struct GpuSpatialRefiner;

@@ -29,9 +29,19 @@
 // Limits (this is a switch for measurements): an entry is found by where the WKB bytes are, their lengths and a
 // hash of the first and last bytes of every row, not by all their bytes, so the tables must stay in place while
 // the process runs (gpu.rert_cache_index_skip_copy does that for the indexed side; the probe side's WKB stays in
-// the table's buffers as long as no operator copies it).  Entries are never dropped: the cache is not destroyed,
-// so no device memory is returned on a CUDA stream that is gone.  Arrays with nulls are not kept.
+// the table's buffers as long as no operator copies it).  The cache is not destroyed.  Arrays with nulls are not
+// kept.
 // RERT_CACHE_INDEX_LOG in the environment: one line on stderr per refinement (hit, miss, full or bypass).
+//
+// RERT_SCHEDULER_RECLAIM (rust/sedona-spatial-join-gpu/src/rert_scheduler/reclaim.rs): the scheduler of the joins
+// drops entries, the least recently used one that no refinement holds first, when a join would wait for device
+// memory (Oldest, DropOldest).  Without it entries are never dropped.  The CUDA stream an entry's memory was taken
+// on may be gone by then (it is the refiner's), and returning memory on a stream that is gone crashes, so a dropped
+// entry is cleared on the calling thread's own stream, which is always there.
+
+#include "gpuspatial/rt/rert_cuda_contexts.hpp"
+
+#include "rmm/cuda_stream_view.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -106,9 +116,18 @@ inline bool RertCacheProbeGeometriesLog() {
   return enabled;
 }
 
+// The clock of "last used" of the cached device data, the index cache of SedonaDB included (rert_cache_index_gpu.rs):
+// one clock, so that the scheduler can tell which piece of either cache was used least recently.
+inline uint64_t RertCacheClockTick() {
+  static std::atomic<uint64_t> clock{0};
+  return ++clock;
+}
+
 template <typename GEOMS_T>
 class RertProbeGeometriesCache {
  public:
+  static constexpr uint64_t kNone = ~0ull;
+
   // One per process, never destroyed (see the limits above).
   static RertProbeGeometriesCache& instance() {
     static auto* cache = new RertProbeGeometriesCache();
@@ -118,17 +137,62 @@ class RertProbeGeometriesCache {
   std::shared_ptr<const GEOMS_T> Find(const RertProbeGeometriesKey& key) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto it = entries_.find(key);
-    return it == entries_.end() ? nullptr : it->second;
+    if (it == entries_.end()) return nullptr;
+    it->second->used = RertCacheClockTick();
+    return it->second->geoms;
   }
 
   // Keeps geoms unless the cache is full; false when it is.  The caller has waited for the device to finish
   // writing geoms.
-  bool Insert(const RertProbeGeometriesKey& key, std::shared_ptr<const GEOMS_T> geoms) {
+  bool Insert(const RertProbeGeometriesKey& key, std::shared_ptr<GEOMS_T> geoms) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (entries_.count(key) != 0) return true;
     if (bytes_ + key.bytes > RertCacheProbeGeometriesMB() * 1024 * 1024) return false;
     bytes_ += key.bytes;
-    entries_.emplace(key, std::move(geoms));
+    auto entry = std::make_shared<Entry>();
+    entry->geoms = std::move(geoms);
+    entry->used = RertCacheClockTick();
+    entries_.emplace(key, std::move(entry));
+    return true;
+  }
+
+  // RERT_SCHEDULER_RECLAIM: when the least recently used entry that no refinement holds was last used (a tick of
+  // RertCacheClockTick); kNone: there is no such entry.
+  uint64_t Oldest() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    uint64_t oldest = kNone;
+    for (const auto& [key, entry] : entries_) {
+      const uint64_t used = entry->used;
+      if (entry->geoms.use_count() == 1 && used < oldest) oldest = used;
+    }
+    return oldest;
+  }
+
+  // RERT_SCHEDULER_RECLAIM: drops that entry and returns its device memory; false: there is none.
+  bool DropOldest() {
+    std::shared_ptr<GEOMS_T> geoms;
+    int cuda_context = 0;
+    {
+      std::unique_lock<std::shared_mutex> lock(mutex_);
+      auto oldest = entries_.end();
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        // held by the cache alone, and nobody can take it while the cache is locked
+        if (it->second->geoms.use_count() != 1) continue;
+        if (oldest == entries_.end() || it->second->used < oldest->second->used) oldest = it;
+      }
+      if (oldest == entries_.end()) return false;
+      geoms = std::move(oldest->second->geoms);
+      cuda_context = oldest->first.cuda_context;
+      bytes_ -= oldest->first.bytes;
+      entries_.erase(oldest);
+    }
+    // in the entry's CUDA context, on a stream that is always there (see the top of the file)
+    auto& contexts = rert::CudaContexts::instance();
+    const int before = rert::CudaContexts::ThreadSlot();
+    contexts.Use(cuda_context);
+    geoms->Clear(rmm::cuda_stream_per_thread);
+    geoms.reset();
+    contexts.Use(before);
     return true;
   }
 
@@ -141,10 +205,13 @@ class RertProbeGeometriesCache {
   }
 
  private:
+  struct Entry {
+    std::shared_ptr<GEOMS_T> geoms;
+    // a tick of RertCacheClockTick, written by Find under the shared lock
+    std::atomic<uint64_t> used{0};
+  };
   mutable std::shared_mutex mutex_;
-  std::unordered_map<RertProbeGeometriesKey, std::shared_ptr<const GEOMS_T>,
-                     RertProbeGeometriesKeyHash>
-      entries_;
+  std::unordered_map<RertProbeGeometriesKey, std::shared_ptr<Entry>, RertProbeGeometriesKeyHash> entries_;
   uint64_t bytes_ = 0;
 };
 

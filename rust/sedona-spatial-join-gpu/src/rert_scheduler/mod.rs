@@ -30,6 +30,7 @@
 //! * `queue`: who goes first among the waiting joins.
 //! * `placement`: the CUDA context of a join (RERT_CUDA_CONTEXTS of them, all alike).
 //! * `estimate`: the device memory a join will need.
+//! * `reclaim`: RERT_SCHEDULER_RECLAIM=1, a join that would wait for memory first has cached data dropped.
 //!
 //! It needs RERT_DEVICE_ELASTIC (libgpuspatial mem/rert_elastic_memory.hpp): device memory that is taken when a
 //! join needs it and returned afterwards, in any context, and counted per join.  Without it the scheduler still
@@ -38,7 +39,9 @@
 //! RERT_SCHEDULER_LOG=1: one line on stderr per join.  With RERT_CUDA_CONTEXT_STATS=<dir>, one line per join in
 //! <dir>/scheduler_joins.csv: ms since the first join when it was admitted, context, megabytes of its build side,
 //! whether it built its index (1) or found it (0), megabytes estimated, megabytes at its peak, megabytes it left
-//! behind (in the caches), ms it waited for admission, ms from admission to its end, the join's number.
+//! behind (in the caches), ms it waited for admission, ms from admission to its end, the join's number.  The last
+//! three columns are RERT_SCHEDULER_RECLAIM's: the pieces of cached data dropped to let the join in, the megabytes
+//! that gave back, and the ms it took.
 //! RERT_SCHEDULER_MAX_WAIT_MS (20000 unless set): a join that has waited this long is let in whatever the budget
 //! says, so that joins which wait for each other's memory do not wait for ever.
 
@@ -46,6 +49,7 @@ mod budget;
 mod estimate;
 mod placement;
 mod queue;
+mod reclaim;
 
 use std::fs::File;
 use std::io::Write;
@@ -147,7 +151,7 @@ static GLOBAL: LazyLock<Option<RertScheduler>> = LazyLock::new(|| {
         let mut file = File::create(format!("{dir}/scheduler_joins.csv")).ok()?;
         writeln!(
             file,
-            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join,waited_build_ms,waited_memory_ms,waited_turn_ms,kept_mb,reserved_mb,limit_mb,running"
+            "admitted_ms,context,build_mb,built,estimate_mb,peak_mb,left_mb,waited_ms,ran_ms,join,waited_build_ms,waited_memory_ms,waited_turn_ms,kept_mb,reserved_mb,limit_mb,running,reclaimed,reclaimed_mb,reclaim_ms"
         )
         .ok()?;
         Some(Mutex::new(file))
@@ -181,6 +185,8 @@ impl RertScheduler {
         let turn = state.queue.arrive();
         // what the join waited for, ms: another join's build of its build side, memory, an earlier join's turn
         let mut waited_for = [0u64; 3];
+        // RERT_SCHEDULER_RECLAIM: pieces of cached data dropped for this join, the bytes that gave back, ms it took
+        let mut reclaimed = (0u32, 0u64, 0u64);
         let (context, builds, estimate, recurring) = loop {
             let looked = Instant::now();
             // a build side the cache does not keep is built by every join: nothing to find, nothing to wait for
@@ -204,6 +210,18 @@ impl RertScheduler {
                 let estimate = state.estimate.of(&request, builds);
                 let running = state.placement.running_joins();
                 ready = state.budget.fits(estimate, running);
+                // ReRT-Mux: RERT_SCHEDULER_RECLAIM, the caches give way to a join that would wait for memory
+                if !ready && !overdue && reclaim::on() {
+                    let kept = state.budget.account().0;
+                    let dropped = reclaim::make_room(&mut *state, &request, estimate);
+                    if dropped > 0 {
+                        reclaimed.0 += dropped;
+                        reclaimed.1 += kept.saturating_sub(state.budget.account().0);
+                        reclaimed.2 += looked.elapsed().as_millis() as u64;
+                        // the caches have changed, and with them where the join may go: look again
+                        continue;
+                    }
+                }
                 if overdue || (ready && state.queue.may_pass(turn)) {
                     break (context, builds, estimate, recurring);
                 }
@@ -249,6 +267,7 @@ impl RertScheduler {
             built: AtomicBool::new(builds),
             waited,
             waited_for,
+            reclaimed,
             account,
             running_at_admission,
             admitted: Instant::now(),
@@ -267,6 +286,7 @@ pub(crate) struct RertJoinTicket {
     recurring: bool,
     estimate: u64,
     waited_for: [u64; 3],
+    reclaimed: (u32, u64, u64),
     account: (u64, u64, u64),
     running_at_admission: usize,
     built: AtomicBool,
@@ -286,6 +306,12 @@ impl RertJoinTicket {
         sedona_libgpuspatial::rert_join_enter(self.join);
         sedona_libgpuspatial::rert_set_cuda_context(self.context);
         RertJoinGuard(())
+    }
+
+    /// What the scheduler knows the join's build side by, and the join's context: for the cache that keeps its
+    /// index (RERT_SCHEDULER_RECLAIM).  None: a build side no other join can have.
+    pub(crate) fn placed(&self) -> Option<(RertBuildKey, usize)> {
+        self.recurring.then_some((self.build_key, self.context))
     }
 
     /// The join found its index in the cache of its context.
@@ -327,7 +353,7 @@ impl Drop for RertJoinTicket {
             let mb = |bytes: u64| bytes as f64 / 1048576.0;
             let _ = writeln!(
                 record.lock(),
-                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.0},{:.0},{:.0},{}",
+                "{},{},{:.2},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.0},{:.0},{:.0},{},{},{:.0},{}",
                 (self.admitted - self.scheduler.started).as_millis(),
                 self.context,
                 mb(self.build_bytes as u64),
@@ -344,7 +370,10 @@ impl Drop for RertJoinTicket {
                 mb(self.account.0),
                 mb(self.account.1),
                 mb(self.account.2),
-                self.running_at_admission
+                self.running_at_admission,
+                self.reclaimed.0,
+                mb(self.reclaimed.1),
+                self.reclaimed.2
             );
         }
     }

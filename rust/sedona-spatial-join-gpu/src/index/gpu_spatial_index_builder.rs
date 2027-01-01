@@ -308,7 +308,11 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         let (index, refiner) = (Arc::new(index), Arc::new(refiner));
         let rert_kept = rert_build_side.is_some();
         if let Some(side) = rert_build_side {
-            side.store(&index, &refiner);
+            side.store(
+                &index,
+                &refiner,
+                rert_ticket.as_ref().and_then(|ticket| ticket.placed()),
+            );
         }
         if let Some(ticket) = &rert_ticket {
             ticket.built_index(rert_kept);

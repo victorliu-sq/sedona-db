@@ -35,6 +35,7 @@ use sedona_libgpuspatial::{GpuSpatialIndex, GpuSpatialRefiner};
 use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
 
 use crate::rert_cache_index::view_parts;
+use crate::rert_scheduler::RertBuildKey;
 
 /// Built sides kept at most per CUDA context (RERT_CUDA_CONTEXTS: a build side is kept once in every context
 /// that a query used it in); the oldest goes first.
@@ -52,6 +53,17 @@ struct Entry {
     buffers: Vec<Buffer>,
     index: Arc<GpuSpatialIndex>,
     refiner: Arc<GpuSpatialRefiner>,
+    /// RERT_SCHEDULER_RECLAIM: when a join last found or stored it (a tick of rert_cache_clock)
+    used: u64,
+    /// RERT_SCHEDULER: the build side and the CUDA context the scheduler knows it by
+    placed: Option<(RertBuildKey, usize)>,
+}
+
+impl Entry {
+    /// Whether no join holds the index or the refiner now.  Joins take them in `lookup`, with the cache locked.
+    fn idle(&self) -> bool {
+        Arc::strong_count(&self.index) == 1 && Arc::strong_count(&self.refiner) == 1
+    }
 }
 
 static CACHE: LazyLock<Mutex<Vec<Entry>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -119,7 +131,7 @@ impl BuildSide {
         let mut cache = CACHE.lock();
         // entries whose buffers nobody but the cache holds any more: their table is gone
         cache.retain(|e| e.buffers.iter().all(|b| b.strong_count() > 1));
-        for entry in cache.iter() {
+        for entry in cache.iter_mut() {
             if entry.settings != self.settings || entry.data_ids.len() != self.ids.len() {
                 continue;
             }
@@ -138,6 +150,7 @@ impl BuildSide {
                 if *LOG {
                     eprintln!("rert_cache_index_gpu hit {}", self.ids.len());
                 }
+                entry.used = sedona_libgpuspatial::rert_cache_clock();
                 return Some((
                     Arc::clone(&entry.index),
                     Arc::clone(&entry.refiner),
@@ -151,8 +164,14 @@ impl BuildSide {
         None
     }
 
-    /// Keep what has just been built for these geometries.
-    pub(crate) fn store(self, index: &Arc<GpuSpatialIndex>, refiner: &Arc<GpuSpatialRefiner>) {
+    /// Keep what has just been built for these geometries.  `placed`: the build side and the CUDA context the
+    /// scheduler knows them by (RERT_SCHEDULER).
+    pub(crate) fn store(
+        self,
+        index: &Arc<GpuSpatialIndex>,
+        refiner: &Arc<GpuSpatialRefiner>,
+        placed: Option<(RertBuildKey, usize)>,
+    ) {
         let data_ids = self
             .ids
             .into_iter()
@@ -169,6 +188,42 @@ impl BuildSide {
             buffers: self.buffers,
             index: Arc::clone(index),
             refiner: Arc::clone(refiner),
+            used: sedona_libgpuspatial::rert_cache_clock(),
+            placed,
         });
     }
+}
+
+/// RERT_SCHEDULER_RECLAIM (rert_scheduler/reclaim.rs): when the least recently used entry that no join holds was
+/// last used.  The entries of the build side `spare` are left alone.
+pub(crate) fn oldest_idle(spare: &RertBuildKey) -> Option<u64> {
+    let cache = CACHE.lock();
+    cache
+        .iter()
+        .filter(|e| e.idle() && e.placed.map(|(key, _)| key) != Some(*spare))
+        .map(|e| e.used)
+        .min()
+}
+
+/// RERT_SCHEDULER_RECLAIM: drops that entry, and with it the device memory of its index and its refiner.  Returns
+/// what the scheduler knows it by; None: there is no such entry.
+#[allow(clippy::type_complexity)]
+pub(crate) fn drop_oldest_idle(spare: &RertBuildKey) -> Option<Option<(RertBuildKey, usize)>> {
+    let entry = {
+        let mut cache = CACHE.lock();
+        let at = cache
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.idle() && e.placed.map(|(key, _)| key) != Some(*spare))
+            .min_by_key(|(_, e)| e.used)
+            .map(|(at, _)| at)?;
+        cache.remove(at)
+    };
+    if *LOG {
+        eprintln!("rert_cache_index_gpu reclaimed {}", entry.data_ids.len());
+    }
+    let placed = entry.placed;
+    // the index and the refiner are released here, each in its own CUDA context (gpuspatial_c.cc)
+    drop(entry);
+    Some(placed)
 }
