@@ -172,7 +172,6 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
     rmm::device_uvector<INDEX_T>& aabb_ring_ids,
     rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>>& aabb_vertex_offsets) {
   // ReRT-Mux: RERT_SM_TRAVERSAL_LOG, computing the boxes and building the BVH as two phases
-  if (rert::CoreDispatch::Get().logged()) stream.synchronize();
   rert::CoreDispatch::Phase rert_boxes("refine_boxes", 0, rert_sm_only_);
   auto n_polygons = polygon_ids.size();
   auto num_aabbs = detail::ComputeNumAabbs(stream, polygons, polygon_ids, segs_per_aabb);
@@ -269,7 +268,6 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
                     });
 
   // ReRT-Mux: RERT_SM_TRAVERSAL, the same boxes as a BVH for the SMs (relate_engine.cuh)
-  if (rert::CoreDispatch::Get().logged()) stream.synchronize();
   rert_boxes.set_n(num_aabbs);
   rert_boxes.End();
   if (rert_sm_target_ != nullptr) {
@@ -280,12 +278,6 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
     if (rert_sm_only_) return 1;
   }
   rert::CoreDispatch::Phase rert_phase("refine_build", num_aabbs, false);
-  struct RertWait {  // the build is asynchronous: wait before the phase ends
-    const rmm::cuda_stream_view& stream;
-    ~RertWait() {
-      if (rert::CoreDispatch::Get().logged()) stream.synchronize();
-    }
-  } rert_wait{stream};
   assert(rt_engine_ != nullptr);
   return rt_engine_->BuildAccelCustom(stream.value(), ArrayView<OptixAabb>(aabbs), buffer,
                                       config_.bvh_fast_build, config_.bvh_compact);
@@ -302,7 +294,6 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
     rmm::device_uvector<thrust::pair<INDEX_T, INDEX_T>>& aabb_vertex_offsets,
     rmm::device_uvector<INDEX_T>& part_begins) {
   // ReRT-Mux: RERT_SM_TRAVERSAL_LOG, computing the boxes and building the BVH as two phases
-  if (rert::CoreDispatch::Get().logged()) stream.synchronize();
   rert::CoreDispatch::Phase rert_boxes("refine_boxes", 0, rert_sm_only_);
   auto n_mult_polygons = multi_poly_ids.size();
 
@@ -431,7 +422,6 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
                       return aabb;
                     });
   // ReRT-Mux: RERT_SM_TRAVERSAL, the same boxes as a BVH for the SMs (relate_engine.cuh)
-  if (rert::CoreDispatch::Get().logged()) stream.synchronize();
   rert_boxes.set_n(num_aabbs);
   rert_boxes.End();
   if (rert_sm_target_ != nullptr) {
@@ -442,12 +432,6 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
     if (rert_sm_only_) return 1;
   }
   rert::CoreDispatch::Phase rert_phase("refine_build", num_aabbs, false);
-  struct RertWait {  // the build is asynchronous: wait before the phase ends
-    const rmm::cuda_stream_view& stream;
-    ~RertWait() {
-      if (rert::CoreDispatch::Get().logged()) stream.synchronize();
-    }
-  } rert_wait{stream};
   assert(rt_engine_ != nullptr);
 
   return rt_engine_->BuildAccelCustom(stream.value(), ArrayView<OptixAabb>(aabbs), buffer,

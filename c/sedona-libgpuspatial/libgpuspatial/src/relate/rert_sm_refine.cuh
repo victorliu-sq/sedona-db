@@ -81,18 +81,13 @@ class RertSmRefineScope {
   RertSmRefineScope(const RertSmRefineScope&) = delete;
   RertSmRefineScope& operator=(const RertSmRefineScope&) = delete;
   bool sm() const { return ticket_.sm(); }
-  // RERT_SM_TRAVERSAL_LOG: the launch or the kernel alone is what runs between these two, as the phase
-  // refine_walk.  Both wait for the device, so nothing issued earlier is counted.
+  // RERT_SM_TRAVERSAL_LOG: the launch or the kernel is issued between these two, as the phase refine_walk.
+  // Neither waits for the device: the log must not change what the program does.
   void WalkBegins() {
     if (!rert::CoreDispatch::Get().logged()) return;
-    cudaStreamSynchronize(stream_.value());
     walk_.emplace("refine_walk", pairs_, sm());
   }
-  void WalkEnds() {
-    if (!walk_) return;
-    cudaStreamSynchronize(stream_.value());
-    walk_.reset();
-  }
+  void WalkEnds() { walk_.reset(); }
 
  private:
   rmm::cuda_stream_view stream_;

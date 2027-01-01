@@ -85,8 +85,9 @@ class CoreDispatch {
 
   // RERT_SM_TRAVERSAL_LOG: one part of a step, a line when it ends.  filter_build / refine_build: building a
   // BVH (n = its boxes); refine_boxes: computing those boxes; filter_walk / refine_walk: the launch or the
-  // kernel that walks it (n = its rays).  The time is that of the device's work only if the caller waits for the
-  // device before and at the end of the part (logged()).  Without the log it does nothing.
+  // kernel that walks it (n = its rays).  The log never makes the program wait for the device, so that it does
+  // not change what is measured: the time of a part is the time its host code took, which is the device's time
+  // only where the code waits for the device anyway.  Without the log it does nothing.
   class Phase {
    public:
     Phase(const char* step, size_t n, bool sm) : step_(step), n_(n), sm_(sm), alloc0_(ThreadAllocNanos()) {
@@ -183,7 +184,7 @@ class CoreDispatch {
   bool sm_only() const { return mode_ == 1; }
   // true when steps of this kind can be sent to the SMs, so the second BVH is needed
   bool enabled(Stage stage) const { return mode_ != 0 && (stages_ & (1 << stage)) != 0; }
-  // true when RERT_SM_TRAVERSAL_LOG is written: callers then wait for the device where a Phase ends
+  // true when RERT_SM_TRAVERSAL_LOG is written
   bool logged() const { return log_ != nullptr; }
 
   // One step of `rays` rays: where it runs, for the lifetime of the ticket.
