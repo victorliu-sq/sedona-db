@@ -24,6 +24,7 @@
 #include "relate/relate_predicate.cuh"
 #include "relate/rert_refine_bvh.cuh"
 #include "relate/rert_sm_refine.cuh"  // ReRT-Mux: RERT_SM_TRAVERSAL
+#include "relate/rert_refine_order.cuh"  // ReRT-Mux: RERT_SM_REFINE_ORDER, a trial
 #include "relate/rert_split_refine.cuh"  // ReRT-Mux
 #include "gpuspatial/rt/rert_launch_stats.hpp"  // ReRT-Mux
 
@@ -318,6 +319,8 @@ void RelateEngine<POINT_T, INDEX_T>::EvaluateImpl(
 
   std::optional<rert::LaunchStats::Step> rert_stats;  // ReRT-Mux: RERT_LAUNCH_STATS
   rert_stats.emplace("eval.sort", stream.value());
+  // ReRT-Mux: a trial, RERT_SM_REFINE_ORDER: also by where the point is in the multi-polygon
+  if (!detail::RertSmRefineOrderPairs(stream, point_array, multi_poly_array, point_ids, multi_poly_ids))
   // Sort by polygon id
   thrust::sort(rmm::exec_policy_nosync(stream), zip_begin, zip_end,
                [] __device__(const thrust::tuple<INDEX_T, INDEX_T>& tu1,
