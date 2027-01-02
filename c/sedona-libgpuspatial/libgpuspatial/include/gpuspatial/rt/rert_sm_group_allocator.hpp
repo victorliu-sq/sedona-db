@@ -78,6 +78,14 @@
 //                                  for; measured with RERT_SM_GROUP_PIECES and in the artifact,
 //                                  src/mb/cuda-kernel-sm-groups/group_queue.cu.)  Launch returns when the walk
 //                                  has ended.  Other walks as without it.  (0: off)
+//                                  What the threads of the walks in line share is kept small: which walk is
+//                                  first and how many groups it may take are read without the allocator's
+//                                  lock, a group that comes back wakes no thread, and a walk's thread is woken
+//                                  alone, when the walk becomes one of the first in line.  (Before: one lock
+//                                  and one condition variable for all; every group that came back woke every
+//                                  sleeping walk, some 40 with 16 query streams, they queued on the lock, and
+//                                  the thread that issues chunks slept behind them, 3600 times a second for
+//                                  0.13 ms, while its group stood idle: 11% of the groups' time.)
 //   RERT_SM_GROUP_SPIN=<k>         with CHUNKS: the first k walks behind the first in line do not sleep while
 //                                  they wait, they keep asking (a sleeping thread takes 0.1 ms and more to
 //                                  start when the walk before it has issued its last chunk).  (1)
@@ -99,6 +107,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -119,6 +128,12 @@ class SmGroupAllocator {
     CUcontext context = nullptr;  // the green context as a CUcontext
     cudaStream_t stream = nullptr;  // of the green context; a group is one walk's at a time
     uint32_t sms = 0;
+  };
+
+  // RERT_SM_GROUP_CHUNKS: what the allocator tells the thread of a large walk in the line; the walk's own.
+  struct Waiter {
+    std::atomic<bool> early{false};  // one of the first in line: its thread keeps asking and does not sleep
+    std::condition_variable turn;    // where its thread sleeps until `early`
   };
 
   // One per process, never destroyed.
@@ -152,7 +167,7 @@ class SmGroupAllocator {
   }
   uint32_t group_sms() const { return group_sms_; }
   // A large walk of `rays` rays of kind `kind` comes into the line; its ticket.
-  uint64_t Enter(uint64_t rays, uint32_t kind) {
+  uint64_t Enter(uint64_t rays, uint32_t kind, Waiter* waiter) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!made_) Make();
     // RERT_SM_GROUP_SHORT_FIRST: the place in the line, see the top of the file
@@ -160,15 +175,19 @@ class SmGroupAllocator {
     if (short_first_ > 0 && kind < kKinds && ms_per_ray_[kind] > 0) {
       key += short_first_ * ms_per_ray_[kind] * static_cast<double>(rays) / static_cast<double>(budget());
     }
-    const Waiting walk{next_ticket_, key};
+    const Waiting walk{next_ticket_, key, waiter};
     auto at = chunk_line_.begin();
     while (at != chunk_line_.end() && at->key <= key) ++at;
     chunk_line_.insert(at, walk);
+    PublishLine();
     return next_ticket_++;
   }
   // A free group for a chunk of the walk, if the walk is the first in line and large walks may hold one more;
-  // -1: none now.
+  // -1: none now.  Asked again and again by the walk's thread: without the lock when there is none.
   int TakeOne(uint64_t ticket) {
+    if (first_.load(std::memory_order_acquire) != ticket || takeable_.load(std::memory_order_acquire) == 0) {
+      return -1;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if (chunk_line_.empty() || chunk_line_.front().ticket != ticket || large_held_ >= budget() || free_.empty()) {
       return -1;
@@ -177,13 +196,11 @@ class SmGroupAllocator {
     free_.pop_back();
     large_walk_[g] = true;
     large_held_++;
+    PublishGroups();
     return g;
   }
   // true: the walk is the first in line (it may issue its next chunk on a group it holds).
-  bool First(uint64_t ticket) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return !chunk_line_.empty() && chunk_line_.front().ticket == ticket;
-  }
+  bool First(uint64_t ticket) const { return first_.load(std::memory_order_acquire) == ticket; }
   // The walk has issued its last chunk: the next walk in line may take the groups that come free.
   void Leave(uint64_t ticket) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -193,7 +210,7 @@ class SmGroupAllocator {
         break;
       }
     }
-    came_back_.notify_all();
+    PublishLine();  // wakes the walk that has become one of the first, and no other
   }
   // A walk of `rays` rays of kind `kind` has ended; its chunks ran for group_ms on their groups, added up.
   void Learn(uint64_t rays, uint32_t kind, double group_ms) {
@@ -204,20 +221,13 @@ class SmGroupAllocator {
   }
   // The walk can take no group now and none of its chunks runs.  One of the first in line (RERT_SM_GROUP_SPIN):
   // returns at once, the caller asks again.  Further back: sleeps until it is one of the first.
-  void WaitTurn(uint64_t ticket) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    auto early = [&] {
-      for (size_t i = 0; i < chunk_line_.size() && i <= spin_; i++) {
-        if (chunk_line_[i].ticket == ticket) return true;
-      }
-      return false;
-    };
-    if (early()) {
-      lock.unlock();
+  void WaitTurn(Waiter& waiter) {
+    if (waiter.early.load(std::memory_order_acquire)) {
       std::this_thread::yield();
       return;
     }
-    came_back_.wait(lock, early);
+    std::unique_lock<std::mutex> lock(mutex_);
+    waiter.turn.wait(lock, [&] { return waiter.early.load(std::memory_order_acquire); });
   }
   static double NowMs() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -238,6 +248,7 @@ class SmGroupAllocator {
           taken.push_back(free_.back());
           free_.pop_back();
         }
+        PublishGroups();
       }
       return taken;
     }
@@ -257,6 +268,7 @@ class SmGroupAllocator {
       large_walk_[taken.back()] = true;
     }
     large_held_ += want;
+    PublishGroups();
     return taken;
   }
 
@@ -271,7 +283,8 @@ class SmGroupAllocator {
       large_held_--;
     }
     free_.push_back(g);
-    came_back_.notify_all();
+    PublishGroups();
+    if (!line_.empty()) came_back_.notify_all();  // large walks that wait for all their groups (without CHUNKS)
   }
 
   // The name of "k groups" for the log; k up to 64.
@@ -372,6 +385,24 @@ class SmGroupAllocator {
     CUcontext popped = nullptr;
     Check(cuCtxPopCurrent(&popped) == CUDA_SUCCESS, "cuCtxPopCurrent");
     made_ = true;
+    PublishGroups();
+  }
+  // With mutex_ held, after free_ or large_held_ has changed: how many groups the first large walk in line may take.
+  void PublishGroups() {
+    const size_t b = budget();
+    takeable_.store(std::min(free_.size(), b - std::min(b, large_held_)), std::memory_order_release);
+  }
+  // With mutex_ held, after chunk_line_ has changed: which walk is first, and which walks are among the first
+  // (RERT_SM_GROUP_SPIN); a walk that has become one of them is woken.
+  void PublishLine() {
+    first_.store(chunk_line_.empty() ? kNoTicket : chunk_line_.front().ticket, std::memory_order_release);
+    for (size_t i = 0; i < chunk_line_.size(); i++) {
+      Waiter* waiter = chunk_line_[i].waiter;
+      const bool early = i <= spin_;
+      if (waiter->early.load(std::memory_order_relaxed) == early) continue;
+      waiter->early.store(early, std::memory_order_release);
+      if (early) waiter->turn.notify_one();
+    }
   }
 
   size_t cap_ = 0;             // RERT_SM_GROUP_CAP; 0: off
@@ -389,8 +420,12 @@ class SmGroupAllocator {
   struct Waiting {
     uint64_t ticket;
     double key;  // the line is in the order of this
+    Waiter* waiter;
   };
   std::vector<Waiting> chunk_line_;  // RERT_SM_GROUP_CHUNKS: the large walks that have chunks left to issue
+  static constexpr uint64_t kNoTicket = ~uint64_t{0};
+  std::atomic<uint64_t> first_{kNoTicket};  // the ticket of the first walk in chunk_line_, read without mutex_
+  std::atomic<size_t> takeable_{0};         // the groups that walk may take now, read without mutex_
   size_t full_groups_ = 0;     // how many groups of group_sms_ SMs there are
   std::mutex mutex_;
   bool made_ = false;
@@ -503,7 +538,8 @@ class SmGroupWalk {
     auto& allocator = SmGroupAllocator::Get();
     uint64_t per = allocator.chunk_rays(n);
     per = (per + align_ - 1) / align_ * align_;
-    const uint64_t ticket = allocator.Enter(n, kind_);
+    SmGroupAllocator::Waiter waiter;  // in the line until Leave
+    const uint64_t ticket = allocator.Enter(n, kind_, &waiter);
     bool in_line = true;
     std::vector<int> running;  // the groups a chunk of this walk runs on
     std::vector<double> since(64, 0.0);  // by group: when its chunk was issued
@@ -558,11 +594,12 @@ class SmGroupWalk {
         }
         if (moved) continue;
         if (running.empty()) {
-          allocator.WaitTurn(ticket);  // nothing of this walk runs and no group may be taken
+          allocator.WaitTurn(waiter);  // nothing of this walk runs and no group may be taken
         } else {
           std::this_thread::yield();
         }
       }
+      if (in_line) allocator.Leave(ticket);  // a walk of no rays
       allocator.Learn(n, kind_, group_ms);
     } catch (...) {
       for (int g : running) {
