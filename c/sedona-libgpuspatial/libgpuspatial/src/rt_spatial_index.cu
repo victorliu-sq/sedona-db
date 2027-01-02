@@ -513,6 +513,10 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
     if (rert_points != nullptr) {  // ReRT-Mux
       d_points = std::move(*rert_points);
     }
+  } else if (ctx.rert_sm && indexing_points_ && rert_sm_ != nullptr &&
+             n_rects <= rert::kSmPointIndexMostBoxes && rert::SmBoxesWalkPointIndex()) {
+    // ReRT-Mux: RERT_BOXES_WALK_POINT_INDEX, the probe boxes walk the index's own tree (index/rert_sm_index.cuh)
+    ctx.rert_boxes_walk = true;
   } else if (ctx.rert_sm && indexing_points_) {
     // ReRT-Mux: RERT_SM_TRAVERSAL, the indexed points are cast at the probe boxes: a BVH for the SMs over them
     rert::CoreDispatch::Phase rert_phase("filter_build", n_rects, true);
@@ -564,6 +568,21 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
 
   auto cap = ctx.counter->value(stream);
   rert_phase.reset();  // ReRT-Mux
+  // ReRT-Mux: RERT_BOXES_WALK_POINT_INDEX, a probe box covers too much of the index for one device thread: the
+  // indexed points are cast at the probe boxes after all
+  if (ctx.rert_boxes_walk && (cap & rert::kSmPointIndexOver) != 0) {
+    ctx.rert_boxes_walk = false;
+    {
+      rert::CoreDispatch::Phase rert_build("filter_build", n_rects, true);
+      ctx.rert_probe_sm = std::make_shared<rert::SmIndex>();
+      rert::SmBuild(*ctx.rert_probe_sm, stream, ArrayView<box_t>(d_rects));
+    }
+    ctx.counter->set_value_to_zero_async(stream);
+    rert_phase.emplace("filter_walk", rert_rays, ctx.rert_sm);
+    query(true /* counting */);
+    cap = ctx.counter->value(stream);
+    rert_phase.reset();
+  }
   if (cap == 0) {
     return;
   }
@@ -680,6 +699,16 @@ template <typename SCALAR_T, int N_DIM>
 void RTSpatialIndex<SCALAR_T, N_DIM>::handleBuildPoint(SpatialIndexContext& ctx,
                                                        ArrayView<box_t> rects,
                                                        bool counting) const {
+  if (ctx.rert_sm && ctx.rert_boxes_walk) {  // ReRT-Mux: RERT_BOXES_WALK_POINT_INDEX
+    rert::SmPointIndexBoxQuery(
+        *rert_sm_, ctx.stream, ArrayView<box_t>(rects_), ArrayView<index_t>(point_ranges_),
+        ArrayView<index_t>(reordered_point_indices_), ArrayView<point_t>(points_), rects,
+        counting ? ctx.counter->data() : nullptr,
+        counting ? QueueView<index_t>() : ctx.build_indices.DeviceObject(),
+        counting ? ArrayView<index_t>()
+                 : ArrayView<index_t>(ctx.probe_indices.data(), ctx.probe_indices.size()));
+    return;
+  }
   if (ctx.rert_sm) {  // ReRT-Mux: RERT_SM_TRAVERSAL, the probe boxes that cover an indexed point
     rert::SmPointQuery(
         *ctx.rert_probe_sm, ctx.stream, rects, ArrayView<point_t>(points_),

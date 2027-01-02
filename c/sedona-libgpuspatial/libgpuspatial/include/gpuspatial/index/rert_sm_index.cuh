@@ -51,6 +51,7 @@
 #include <cuBQL/builder/cuda.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <type_traits>
@@ -262,6 +263,93 @@ void SmBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BO
   }
   thrust::for_each(rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
                    thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(rects2.size())), one);
+}
+
+// RERT_BOXES_WALK_POINT_INDEX=1, a trial: probe boxes on an index over points walk the index's own tree.
+//
+// An index over points keeps its points in groups (of n_points_per_aabb, neighbours on a Morton curve) and a tree
+// over the boxes of the groups.  A probe with points walks that tree.  A probe with boxes does not: a tree is
+// built over the probe boxes and every indexed point is cast at it, so one probe box on an index of 6,000,000
+// points is a walk of 6,000,000 rays, twice (count, then write), whatever the box covers.  Alone that is quick,
+// but beside other queries it is a large walk that waits for its turn with theirs (RERT_SM_GROUP_CAP), and its
+// work does not shrink with the answer.
+//
+// Here each probe box walks the index's tree and tests the points of the groups whose box it meets: the work
+// follows what the box covers.  One device thread does all of one box, so a box that covers much of the index
+// would take long: when counting, a box that meets more than kSmPointIndexMostGroups groups sets the top bit of
+// *count and stops, and the caller casts the points as before (at most kSmPointIndexMostBoxes boxes come here, so
+// the pairs counted stay below that bit).  An index over points has no empty point (its boxes were tested
+// min == max), so every point is inside its group's box.
+//
+// count != nullptr: only count the pairs.  Else append (probe box, point) to box_ids / point_ids, as
+// SmPointQuery does for the tree over the probe boxes.
+constexpr uint32_t kSmPointIndexMostBoxes = 4096;
+constexpr uint32_t kSmPointIndexMostGroups = 16384;
+constexpr uint32_t kSmPointIndexOver = 0x80000000u;
+
+inline bool SmBoxesWalkPointIndex() {
+  static const bool on = [] {
+    const char* v = std::getenv("RERT_BOXES_WALK_POINT_INDEX");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  return on;
+}
+
+template <typename POINT_T, typename BOX_T>
+void SmPointIndexBoxQuery(const SmIndex& index, rmm::cuda_stream_view stream, ArrayView<BOX_T> groups,
+                          ArrayView<uint32_t> ranges, ArrayView<uint32_t> order, ArrayView<POINT_T> points,
+                          ArrayView<BOX_T> rects, uint32_t* count, QueueView<uint32_t> box_ids,
+                          ArrayView<uint32_t> point_ids) {
+  SmGroups::Lease lease(stream, rects.size());  // RERT_SM_GROUPS: the walk goes on a stream of its group
+  stream = lease.stream();
+  const auto view = SmViewOf(index);
+  SmGroupWalk walk(stream, rects.size());  // RERT_SM_GROUP_CAP: the walk's groups of SMs
+  auto one =
+      [=] __device__(uint32_t i) mutable {
+        const BOX_T rect = rects[i];
+        if (!rect.valid()) return;
+        const cuBQL::box3f q = detail::SmBox(rect);
+        uint32_t found = 0;
+        uint32_t met = 0;
+        bool over = false;
+        auto leaf = [&](const uint32_t* prims, size_t n) -> int {
+          for (size_t k = 0; k < n; k++) {
+            const uint32_t group = prims[k];
+            if (!groups[group].intersects(rect)) continue;
+            if (count != nullptr && ++met > kSmPointIndexMostGroups) {
+              over = true;
+              return CUBQL_TERMINATE_TRAVERSAL;
+            }
+            for (uint32_t at = ranges[group]; at < ranges[group + 1]; at++) {
+              const uint32_t point_id = order[at];
+              if (!rect.covers(points[point_id])) continue;
+              if (count != nullptr) {
+                found++;
+              } else {
+                auto tail = box_ids.Append(i);
+                point_ids[tail] = point_id;
+              }
+            }
+          }
+          return CUBQL_CONTINUE_TRAVERSAL;
+        };
+        SmForEachLeaf(view, q, leaf);
+        if (count == nullptr) return;
+        if (over) {
+          atomicOr(count, kSmPointIndexOver);
+        } else if (found > 0) {
+          atomicAdd(count, found);
+        }
+      };
+  if (walk.on()) {  // a part of the walk on each group
+    walk.Launch(static_cast<uint32_t>(rects.size()), [&](cudaStream_t part, uint32_t first, uint32_t last) {
+      thrust::for_each(rmm::exec_policy_nosync(rmm::cuda_stream_view(part)),
+                       thrust::counting_iterator<uint32_t>(first), thrust::counting_iterator<uint32_t>(last), one);
+    });
+    return;
+  }
+  thrust::for_each(rmm::exec_policy_nosync(stream), thrust::counting_iterator<uint32_t>(0),
+                   thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(rects.size())), one);
 }
 
 }  // namespace rert

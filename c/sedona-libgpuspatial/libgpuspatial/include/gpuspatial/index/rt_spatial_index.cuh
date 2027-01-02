@@ -62,6 +62,8 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
     bool rert_sm = false;  // ReRT-Mux: RERT_SM_TRAVERSAL, this probe's filter runs on the SMs
     // ReRT-Mux: RERT_SM_TRAVERSAL, an index over points probed with boxes: the BVH over the probe boxes
     std::shared_ptr<rert::SmIndex> rert_probe_sm;
+    // ReRT-Mux: RERT_BOXES_WALK_POINT_INDEX, the probe boxes walk the index's tree instead (no rert_probe_sm)
+    bool rert_boxes_walk = false;
 #ifdef GPUSPATIAL_PROFILING
     // counters
     double alloc_ms = 0.0;
