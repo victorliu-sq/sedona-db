@@ -78,6 +78,16 @@
 //                                  for; measured with RERT_SM_GROUP_PIECES and in the artifact,
 //                                  src/mb/cuda-kernel-sm-groups/group_queue.cu.)  Launch returns when the walk
 //                                  has ended.  Other walks as without it.  (0: off)
+//   RERT_SM_GROUP_SPIN=<k>         with CHUNKS: the first k walks behind the first in line do not sleep while
+//                                  they wait, they keep asking (a sleeping thread takes 0.1 ms and more to
+//                                  start when the walk before it has issued its last chunk).  (1)
+//   RERT_SM_GROUP_SHORT_FIRST=<f>  with CHUNKS, a trial: the line of large walks is not in the order they came.
+//                                  A walk's place is by (when it came) + f x (how long it would run alone on
+//                                  all the groups, from what earlier walks of its kind took per ray), so a
+//                                  short walk goes before a long one that came less than f x the difference
+//                                  earlier, and no walk waits for ever.  The first in line may change while a
+//                                  walk runs: it then gets no further group until it is first again.  (0: off,
+//                                  the order they came)
 //
 // Unset or 0: off.  Not together with RERT_SM_GROUPS (rt/rert_sm_groups.hpp, two fixed groups in one context).
 // RERT_SM_TRAVERSAL_LOG: the `where` of a walk's line is sm_groups_<k>, k the groups it was given.
@@ -89,6 +99,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -140,18 +151,28 @@ class SmGroupAllocator {
     return budget();
   }
   uint32_t group_sms() const { return group_sms_; }
-  // A large walk comes to the end of the line; its ticket.
-  uint64_t Enter() {
+  // A large walk of `rays` rays of kind `kind` comes into the line; its ticket.
+  uint64_t Enter(uint64_t rays, uint32_t kind) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!made_) Make();
-    line_.push_back(next_ticket_);
+    // RERT_SM_GROUP_SHORT_FIRST: the place in the line, see the top of the file
+    double key = NowMs();
+    if (short_first_ > 0 && kind < kKinds && ms_per_ray_[kind] > 0) {
+      key += short_first_ * ms_per_ray_[kind] * static_cast<double>(rays) / static_cast<double>(budget());
+    }
+    const Waiting walk{next_ticket_, key};
+    auto at = chunk_line_.begin();
+    while (at != chunk_line_.end() && at->key <= key) ++at;
+    chunk_line_.insert(at, walk);
     return next_ticket_++;
   }
   // A free group for a chunk of the walk, if the walk is the first in line and large walks may hold one more;
   // -1: none now.
   int TakeOne(uint64_t ticket) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (line_.empty() || line_.front() != ticket || large_held_ >= budget() || free_.empty()) return -1;
+    if (chunk_line_.empty() || chunk_line_.front().ticket != ticket || large_held_ >= budget() || free_.empty()) {
+      return -1;
+    }
     const int g = free_.back();
     free_.pop_back();
     large_walk_[g] = true;
@@ -161,20 +182,45 @@ class SmGroupAllocator {
   // true: the walk is the first in line (it may issue its next chunk on a group it holds).
   bool First(uint64_t ticket) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return !line_.empty() && line_.front() == ticket;
+    return !chunk_line_.empty() && chunk_line_.front().ticket == ticket;
   }
   // The walk has issued its last chunk: the next walk in line may take the groups that come free.
   void Leave(uint64_t ticket) {
     std::lock_guard<std::mutex> lock(mutex_);
-    line_.erase(std::remove(line_.begin(), line_.end(), ticket), line_.end());
+    for (auto at = chunk_line_.begin(); at != chunk_line_.end(); ++at) {
+      if (at->ticket == ticket) {
+        chunk_line_.erase(at);
+        break;
+      }
+    }
     came_back_.notify_all();
   }
-  // Sleeps until TakeOne(ticket) may give a group.
+  // A walk of `rays` rays of kind `kind` has ended; its chunks ran for group_ms on their groups, added up.
+  void Learn(uint64_t rays, uint32_t kind, double group_ms) {
+    if (kind >= kKinds || rays == 0) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const double now = group_ms / static_cast<double>(rays);
+    ms_per_ray_[kind] = ms_per_ray_[kind] > 0 ? 0.75 * ms_per_ray_[kind] + 0.25 * now : now;
+  }
+  // The walk can take no group now and none of its chunks runs.  One of the first in line (RERT_SM_GROUP_SPIN):
+  // returns at once, the caller asks again.  Further back: sleeps until it is one of the first.
   void WaitTurn(uint64_t ticket) {
     std::unique_lock<std::mutex> lock(mutex_);
-    came_back_.wait(lock, [&] {
-      return !line_.empty() && line_.front() == ticket && large_held_ < budget() && !free_.empty();
-    });
+    auto early = [&] {
+      for (size_t i = 0; i < chunk_line_.size() && i <= spin_; i++) {
+        if (chunk_line_[i].ticket == ticket) return true;
+      }
+      return false;
+    };
+    if (early()) {
+      lock.unlock();
+      std::this_thread::yield();
+      return;
+    }
+    came_back_.wait(lock, early);
+  }
+  static double NowMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
 
   // The groups of a walk of `rays` rays; empty: none, the walk goes on the caller's stream.
@@ -187,7 +233,7 @@ class SmGroupAllocator {
       if (want == 1 && odd_ >= 0 && odd_free_) {
         odd_free_ = false;
         taken.push_back(odd_);
-      } else if (line_.empty() && free_.size() >= want) {  // not while a large walk waits for groups
+      } else if (line_.empty() && chunk_line_.empty() && free_.size() >= want) {  // not while a large walk waits
         for (size_t i = 0; i < want; i++) {
           taken.push_back(free_.back());
           free_.pop_back();
@@ -256,6 +302,9 @@ class SmGroupAllocator {
     min_rays_ = Env("RERT_SM_GROUP_MIN_RAYS", 0);
     pieces_ = std::max<size_t>(1, Env("RERT_SM_GROUP_PIECES", 1));
     chunks_ = Env("RERT_SM_GROUP_CHUNKS", 0);
+    spin_ = Env("RERT_SM_GROUP_SPIN", 1);
+    const char* f = std::getenv("RERT_SM_GROUP_SHORT_FIRST");
+    short_first_ = f == nullptr ? 0.0 : std::max(0.0, std::atof(f));
   }
   // The groups that large walks may hold together, with mutex_ held and the groups made.
   size_t budget() const { return full_groups_ > reserve_ ? full_groups_ - reserve_ : 1; }
@@ -333,6 +382,15 @@ class SmGroupAllocator {
   size_t min_rays_ = 0;
   size_t pieces_ = 1;
   size_t chunks_ = 0;          // RERT_SM_GROUP_CHUNKS; 0: off
+  size_t spin_ = 1;            // RERT_SM_GROUP_SPIN
+  double short_first_ = 0;     // RERT_SM_GROUP_SHORT_FIRST; 0: off
+  static constexpr uint32_t kKinds = 4;
+  double ms_per_ray_[kKinds] = {0, 0, 0, 0};  // by kind of walk: group time per ray of the walks so far
+  struct Waiting {
+    uint64_t ticket;
+    double key;  // the line is in the order of this
+  };
+  std::vector<Waiting> chunk_line_;  // RERT_SM_GROUP_CHUNKS: the large walks that have chunks left to issue
   size_t full_groups_ = 0;     // how many groups of group_sms_ SMs there are
   std::mutex mutex_;
   bool made_ = false;
@@ -350,7 +408,9 @@ class SmGroupAllocator {
 // One walk of `rays` rays whose inputs were issued on `stream`: its groups, for the lifetime of the object.
 class SmGroupWalk {
  public:
-  SmGroupWalk(const rmm::cuda_stream_view& stream, size_t rays) {
+  // kind: what the walk is, for RERT_SM_GROUP_SHORT_FIRST (walks of one kind take about as long per ray)
+  enum Kind : uint32_t { kFilter = 0, kRefine = 1, kRefinePairs = 2 };
+  SmGroupWalk(const rmm::cuda_stream_view& stream, size_t rays, Kind kind = kFilter) : kind_(kind) {
     previous_ = Current();
     Current() = this;
     auto& allocator = SmGroupAllocator::Get();
@@ -443,9 +503,11 @@ class SmGroupWalk {
     auto& allocator = SmGroupAllocator::Get();
     uint64_t per = allocator.chunk_rays(n);
     per = (per + align_ - 1) / align_ * align_;
-    const uint64_t ticket = allocator.Enter();
+    const uint64_t ticket = allocator.Enter(n, kind_);
     bool in_line = true;
     std::vector<int> running;  // the groups a chunk of this walk runs on
+    std::vector<double> since(64, 0.0);  // by group: when its chunk was issued
+    double group_ms = 0;       // how long the chunks ran, added up (until this thread saw their end)
     uint64_t next = 0;         // the rays before this one are issued
     auto issue_on = [&](int g) {
       const auto& group = allocator.group(g);
@@ -453,6 +515,7 @@ class SmGroupWalk {
       InGroup in(group);
       issue(group.stream, static_cast<uint32_t>(next), static_cast<uint32_t>(last));
       next = last;
+      since[g % 64] = SmGroupAllocator::NowMs();
     };
     auto ended = [&](int g) {
       const auto& group = allocator.group(g);
@@ -479,6 +542,7 @@ class SmGroupWalk {
             continue;
           }
           moved = true;
+          group_ms += SmGroupAllocator::NowMs() - since[running[i] % 64];
           if (next < n && allocator.First(ticket)) {  // the next chunk on the same group
             issue_on(running[i]);
             i++;
@@ -494,11 +558,12 @@ class SmGroupWalk {
         }
         if (moved) continue;
         if (running.empty()) {
-          allocator.WaitTurn(ticket);  // nothing of this walk runs: sleep until a group may be taken
+          allocator.WaitTurn(ticket);  // nothing of this walk runs and no group may be taken
         } else {
           std::this_thread::yield();
         }
       }
+      allocator.Learn(n, kind_, group_ms);
     } catch (...) {
       for (int g : running) {
         const auto& group = allocator.group(g);
@@ -515,6 +580,7 @@ class SmGroupWalk {
   }
 
   SmGroupWalk* previous_ = nullptr;
+  Kind kind_ = kFilter;
   bool chunked_ = false;
   std::vector<int> groups_;
   std::vector<bool> issued_;

@@ -227,7 +227,8 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
                   const LaunchParamsPolygonPointQuery<POINT_T, INDEX_T>& params) {
   const auto view = rert::SmViewOf(index);
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
-  rert::SmGroupWalk walk(stream, params.query_size);  // RERT_SM_GROUP_CAP: the walk's groups of SMs
+  // RERT_SM_GROUP_CAP: the walk's groups of SMs
+  rert::SmGroupWalk walk(stream, params.query_size, rert::SmGroupWalk::kRefine);
   RertSmForEach(
       lease.stream(), static_cast<uint32_t>(params.query_size),
       [=] __device__(uint32_t i) {
@@ -327,7 +328,8 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   if (const char* counts = RertSmRefineCountsPath()) RertSmRefineCounts(stream, index, params, counts);
   const auto view = rert::SmViewOf(index);
   rert::SmGroups::Lease lease(stream, params.query_size);  // RERT_SM_GROUPS: a stream of the walk's group
-  rert::SmGroupWalk walk(stream, params.query_size);  // RERT_SM_GROUP_CAP: the walk's groups of SMs
+  // RERT_SM_GROUP_CAP: the walk's groups of SMs
+  rert::SmGroupWalk walk(stream, params.query_size, rert::SmGroupWalk::kRefine);
   if (RertSmRefineOneWalk()) {  // RERT_SM_REFINE_ONE_WALK, on unless 0
     RertSmRefineOneWalkLaunch(lease.stream(), view, params);
     return;
@@ -454,7 +456,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   // the caller chose num_threads for the SMs of its context; the group may hold fewer threads at once
   if (lease.sms() > 0) num_threads = RertSmThreadsPerPair(params.query_size, num_threads, lease.sms());
   // RERT_SM_GROUP_CAP: the walk's groups of SMs, asked for as four threads a pair; the threads of a pair in one part
-  rert::SmGroupWalk walk(stream, params.query_size * 4);
+  rert::SmGroupWalk walk(stream, params.query_size * 4, rert::SmGroupWalk::kRefinePairs);
   if (walk.on()) {
     num_threads = RertSmThreadsPerPair(params.query_size, num_threads, walk.sms());
     walk.set_align(num_threads);
@@ -596,7 +598,7 @@ void RertSmRefine(const rmm::cuda_stream_view& stream, const rert::SmIndex& inde
   // the caller chose num_threads for the SMs of its context; the group may hold fewer threads at once
   if (lease.sms() > 0) num_threads = RertSmThreadsPerPair(params.query_size, num_threads, lease.sms());
   // RERT_SM_GROUP_CAP: the walk's groups of SMs, asked for as four threads a pair; the threads of a pair in one part
-  rert::SmGroupWalk walk(stream, params.query_size * 4);
+  rert::SmGroupWalk walk(stream, params.query_size * 4, rert::SmGroupWalk::kRefinePairs);
   if (walk.on()) {
     num_threads = RertSmThreadsPerPair(params.query_size, num_threads, walk.sms());
     walk.set_align(num_threads);
