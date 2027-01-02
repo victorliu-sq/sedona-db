@@ -54,6 +54,12 @@
 //   RERT_SM_GROUP_LARGE_RAYS=<n>   a walk of more rays than this is a large walk (100000)
 //   RERT_SM_GROUP_RESERVE=<n>      groups of 4 SMs that large walks never hold (2)
 //   RERT_SM_GROUP_MIN_RAYS=<n>     a walk of fewer rays than this takes no group at all (0)
+//   RERT_SM_GROUP_PIECES=<c>       a walk is cut into c pieces per group instead of one, dealt to the groups in
+//                                  turn (piece i to group i mod groups; a group runs its pieces one after another).
+//                                  The rays of a walk come in an order, and where rays that take longer lie
+//                                  together one group gets them all: the walk holds all its groups until that one
+//                                  ends (measured: the parts of a large refine walk add up to 75% of groups x the
+//                                  longest part).  Only while a piece keeps rays_per_group rays.  (1)
 //
 // Unset or 0: off.  Not together with RERT_SM_GROUPS (rt/rert_sm_groups.hpp, two fixed groups in one context).
 // RERT_SM_TRAVERSAL_LOG: the `where` of a walk's line is sm_groups_<k>, k the groups it was given.
@@ -95,6 +101,11 @@ class SmGroupAllocator {
 
   // A walk of fewer rays than this takes no group and does not ask.
   size_t min_rays() const { return min_rays_; }
+  // RERT_SM_GROUP_PIECES: the pieces per group of a walk of n rays on `groups` groups.
+  uint32_t pieces(uint64_t n, uint32_t groups) const {
+    const uint64_t most = n / (static_cast<uint64_t>(groups) * rays_per_group_);
+    return static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(pieces_, most)));
+  }
 
   // The groups of a walk of `rays` rays; empty: none, the walk goes on the caller's stream.
   std::vector<int> Take(size_t rays) {
@@ -173,6 +184,7 @@ class SmGroupAllocator {
     large_rays_ = Env("RERT_SM_GROUP_LARGE_RAYS", 100000);
     reserve_ = Env("RERT_SM_GROUP_RESERVE", 2);
     min_rays_ = Env("RERT_SM_GROUP_MIN_RAYS", 0);
+    pieces_ = std::max<size_t>(1, Env("RERT_SM_GROUP_PIECES", 1));
   }
   static void Check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string("RERT_SM_GROUP_CAP: ") + what + " failed");
@@ -246,6 +258,7 @@ class SmGroupAllocator {
   size_t large_rays_ = 100000;
   size_t reserve_ = 2;
   size_t min_rays_ = 0;
+  size_t pieces_ = 1;
   size_t full_groups_ = 0;     // how many groups of group_sms_ SMs there are
   std::mutex mutex_;
   bool made_ = false;
@@ -307,17 +320,21 @@ class SmGroupWalk {
   template <typename Issue>
   void Launch(uint32_t n, Issue issue) {
     const uint32_t parts = static_cast<uint32_t>(groups_.size());
-    uint32_t per = (n + parts - 1) / parts;
-    per = (per + align_ - 1) / align_ * align_;
     auto& allocator = SmGroupAllocator::Get();
+    const uint32_t pieces = allocator.pieces(n, parts);  // RERT_SM_GROUP_PIECES: per group, dealt in turn
+    const uint64_t all = static_cast<uint64_t>(parts) * pieces;
+    uint64_t per = (n + all - 1) / all;
+    per = (per + align_ - 1) / align_ * align_;
     for (uint32_t j = 0; j < parts; j++) {
-      const uint64_t first = std::min<uint64_t>(n, static_cast<uint64_t>(j) * per);
-      const uint64_t last = std::min<uint64_t>(n, first + per);
-      if (first == last) continue;
       const auto& group = allocator.group(groups_[j]);
       InGroup in(group);
-      issue(group.stream, static_cast<uint32_t>(first), static_cast<uint32_t>(last));
-      issued_[j] = true;
+      for (uint32_t piece = 0; piece < pieces; piece++) {
+        const uint64_t first = std::min<uint64_t>(n, (static_cast<uint64_t>(piece) * parts + j) * per);
+        const uint64_t last = std::min<uint64_t>(n, first + per);
+        if (first == last) continue;
+        issue(group.stream, static_cast<uint32_t>(first), static_cast<uint32_t>(last));
+        issued_[j] = true;
+      }
     }
   }
 
