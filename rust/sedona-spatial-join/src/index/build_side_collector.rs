@@ -186,7 +186,7 @@ impl BuildSideBatchesCollector {
             // ReRT-Mux: the statistics of this batch alone, for the provider to keep
             let mut rert_batch_analyzer = (rert_learns && rert_known.is_none())
                 .then(|| AnalyzeAccumulator::<WkbGeometryBounder>::new(WKB_GEOMETRY));
-            if let Some(known) = &rert_known {
+            if let Some((known, _)) = &rert_known {
                 rert_statistics.merge(known);
             } else {
                 for (wkb_opt, rect) in zip(geom_array.wkbs(), geom_array.rects()) {
@@ -215,7 +215,13 @@ impl BuildSideBatchesCollector {
             }
 
             let num_rows = build_side_batch.num_rows();
-            let in_mem_size = build_side_batch.in_mem_size()?;
+            let in_mem_size = match &rert_known {
+                // ReRT-Mux
+                Some((_, geometry_array_size)) => {
+                    build_side_batch.rert_in_mem_size(*geometry_array_size)?
+                }
+                None => build_side_batch.in_mem_size()?,
+            };
             total_num_rows += num_rows;
             total_size_bytes += in_mem_size;
 

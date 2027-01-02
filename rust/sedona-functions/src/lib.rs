@@ -43,6 +43,7 @@ mod st_geometrytype;
 mod st_geomfromewkb;
 mod st_geomfromwkb;
 pub use st_geomfromwkb::rert_set_skip_point_wkb_check; // ReRT-Mux
+pub use st_geomfromwkb::{RertGeomFromWkbCache, rert_set_geomfromwkb_cache}; // ReRT-Mux
 mod st_geomfromwkt;
 mod st_haszm;
 mod st_interiorringn;

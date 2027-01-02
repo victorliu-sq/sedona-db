@@ -48,6 +48,16 @@ impl EvaluatedBatch {
         }
     }
 
+    /// ReRT-Mux: [`EvaluatedBatch::in_mem_size`] of a batch whose geometry array is known to take
+    /// `geometry_array_size` bytes (`EvaluatedGeometryArray::in_mem_size`), without the pass over
+    /// the array that adds its values up.
+    pub fn rert_in_mem_size(&self, geometry_array_size: usize) -> Result<usize> {
+        if self.geometry_array_is_batch_column() {
+            return self.in_mem_size();
+        }
+        Ok(get_record_batch_memory_size(&self.batch)? + geometry_array_size)
+    }
+
     fn geometry_array_is_batch_column(&self) -> bool {
         self.batch
             .columns()

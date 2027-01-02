@@ -16,13 +16,13 @@
 // under the License.
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     vec,
 };
 
-use arrow_array::{Array, BinaryViewArray, builder::BinaryViewBuilder};
+use arrow_array::{Array, ArrayRef, BinaryViewArray, builder::BinaryViewBuilder};
 use arrow_schema::DataType;
 use datafusion_common::error::{DataFusionError, Result};
 use datafusion_expr::{ColumnarValue, Volatility};
@@ -50,6 +50,24 @@ static RERT_SKIP_POINT_WKB_CHECK: AtomicBool = AtomicBool::new(false);
 /// ReRT-Mux: see [`RERT_SKIP_POINT_WKB_CHECK`]. One value per process.
 pub fn rert_set_skip_point_wkb_check(on: bool) {
     RERT_SKIP_POINT_WKB_CHECK.store(on, Ordering::Relaxed);
+}
+
+/// ReRT-Mux: who remembers the arrays that ST_GeomFromWKB has validated, so that an array a stored
+/// table hands out again in every query is parsed once and not in every query (sedona-spatial-join-gpu
+/// rert_cache_batches.rs, RERT_BUILD_SIDE_BY_BATCH). An implementation answers for the very array it
+/// was shown (the same buffers), and keeps them from being freed and their addresses reused.
+pub trait RertGeomFromWkbCache: std::fmt::Debug + Send + Sync {
+    /// True if `keep` was called with this very array before.
+    fn validated(&self, input: &ArrayRef) -> bool;
+    /// ST_GeomFromWKB has just validated `input`.
+    fn keep(&self, input: &ArrayRef);
+}
+
+static RERT_GEOMFROMWKB_CACHE: OnceLock<Box<dyn RertGeomFromWkbCache>> = OnceLock::new();
+
+/// ReRT-Mux: see [`RertGeomFromWkbCache`]. One per process: the first one set stays.
+pub fn rert_set_geomfromwkb_cache(cache: Box<dyn RertGeomFromWkbCache>) {
+    let _ = RERT_GEOMFROMWKB_CACHE.set(cache);
 }
 
 /// ReRT-Mux: true if `arg` is an array without nulls in which every value is 21 bytes long.
@@ -202,11 +220,22 @@ impl SedonaScalarKernel for STGeomFromWKB {
                 return executor.finish(Arc::new(builder.finish()));
             }
 
+            // ReRT-Mux: an array that was validated here before is not parsed again
+            let rert_array = match (&args[0], RERT_GEOMFROMWKB_CACHE.get()) {
+                (ColumnarValue::Array(array), Some(cache)) => Some((array, cache)),
+                _ => None,
+            };
+            let rert_validated = rert_array.is_some_and(|(array, cache)| cache.validated(array));
             // ReRT-Mux: an array of point-sized values is left for the GPU join to validate
-            if !(RERT_SKIP_POINT_WKB_CHECK.load(Ordering::Relaxed)
-                && rert_all_point_sized(&args[0]))
+            if !rert_validated
+                && !(RERT_SKIP_POINT_WKB_CHECK.load(Ordering::Relaxed)
+                    && rert_all_point_sized(&args[0]))
             {
                 executor.execute_wkb_void(|_maybe_item| Ok(()))?;
+            }
+            // ReRT-Mux
+            if let (false, Some((array, cache))) = (rert_validated, rert_array) {
+                cache.keep(array);
             }
         }
 

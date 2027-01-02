@@ -107,7 +107,7 @@ impl GPUSpatialIndexBuilder {
     /// This method accumulates geometry batches that will be used to build the spatial index.
     /// Each batch contains processed geometry data along with memory usage information.
     fn add_batch(&mut self, indexed_batch: EvaluatedBatch) -> Result<()> {
-        let in_mem_size = indexed_batch.in_mem_size()?;
+        let in_mem_size = crate::rert_cache_batches::in_mem_size(&indexed_batch)?; // ReRT-Mux
         self.indexed_batches.push(indexed_batch);
         self.record_memory_usage(in_mem_size);
         Ok(())

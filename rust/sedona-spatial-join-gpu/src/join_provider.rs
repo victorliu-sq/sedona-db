@@ -106,7 +106,7 @@ impl SpatialJoinProvider for GpuSpatialJoinProvider {
 
     // ReRT-Mux: RERT_BUILD_SIDE_BY_BATCH, the statistics of a build-side batch are collected once
     // (rert_cache_batches.rs)
-    fn rert_known_build_statistics(&self, batch: &EvaluatedBatch) -> Option<GeoStatistics> {
+    fn rert_known_build_statistics(&self, batch: &EvaluatedBatch) -> Option<(GeoStatistics, usize)> {
         crate::rert_cache_batches::known_statistics(batch)
     }
 

@@ -42,6 +42,15 @@
 //!
 //! With gpu.rert_gpu_decode_point_wkb the batches are also left undecoded until something asks for their boxes or
 //! their WKB readers (rert_gpu_decode_point_wkb.rs), so a build side that is found here is not decoded at all.
+//!
+//! A batch of a stored table comes with the same views buffer in every query (the table keeps the array), so a
+//! batch that is kept here is found by the address of its views, without the pass over them.  Kept with it, so
+//! that nothing about a stored batch is computed twice:
+//! * that ST_GeomFromWKB has validated it (sedona-functions st_geomfromwkb.rs asks before it parses every value);
+//! * the bytes of its geometries and the size of its array in memory, which the scheduler and the join's memory
+//!   accounting otherwise add up view by view.
+//! What is left per query for a build side that is found is a few lookups per batch and one table of the
+//! (batch, row) of every geometry.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +58,8 @@ use std::sync::LazyLock;
 
 use arrow::buffer::ScalarBuffer;
 use arrow_array::{Array, ArrayRef, BinaryViewArray};
-use parking_lot::Mutex;
+use datafusion_common::Result;
+use parking_lot::RwLock;
 use sedona_expr::statistics::GeoStatistics;
 use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
 
@@ -60,10 +70,13 @@ pub(crate) static ON: LazyLock<bool> =
 /// RERT_CACHE_INDEX_LOG=1 in the environment: one line on stderr per batch whose statistics are asked for.
 static LOG: LazyLock<bool> = LazyLock::new(|| std::env::var_os("RERT_CACHE_INDEX_LOG").is_some());
 
-/// The statistics of a batch with fewer rows are not kept: walking it costs no more than finding it.
+/// A batch with fewer rows is not kept: walking it costs no more than finding it.
 const FEWEST_ROWS_KEPT: usize = 4096;
-/// The statistics of at most this many batches are kept; the half used least recently goes when it is full.
+/// At most this many batches are kept, and at most this many bytes of their views (16 a row); the half used
+/// least recently goes when either is full.  Only build-side batches of joins are kept (`learn_statistics`), so
+/// what fills it besides the stored tables is build sides that queries compute, which are never found again.
 const MOST_BATCHES_KEPT: usize = 4096;
+const MOST_VIEW_BYTES_KEPT: usize = 2 << 30;
 
 /// What a batch of geometries is known by: its data buffers and its views.
 #[derive(Clone)]
@@ -74,14 +87,26 @@ pub(crate) struct Shape {
     views: ScalarBuffer<u128>,
 }
 
+fn buffer_addresses(array: &BinaryViewArray) -> Vec<usize> {
+    array.data_buffers().iter().map(|b| b.as_ptr() as usize).collect()
+}
+
 impl Shape {
-    /// None: not a view array, or one with nulls.
+    /// None: not a view array, or one with nulls.  A batch that is kept is found by the address of its views;
+    /// of any other the views are read once.
     pub(crate) fn of(array: &ArrayRef) -> Option<Self> {
         let array = array.as_any().downcast_ref::<BinaryViewArray>()?;
         if array.null_count() > 0 {
             return None;
         }
-        let buffers: Vec<usize> = array.data_buffers().iter().map(|b| b.as_ptr() as usize).collect();
+        if let Some(kept) = kept_by_views(array) {
+            return Some(kept.shape);
+        }
+        Some(Self::read(array))
+    }
+
+    fn read(array: &BinaryViewArray) -> Self {
+        let buffers = buffer_addresses(array);
         let views = array.views().clone();
         // two chains that do not wait for each other, over the two halves of a view
         let (mut low, mut high) = (0x9E37_79B9_7F4A_7C15u64 ^ views.len() as u64, 0xC2B2_AE3D_27D4_EB4Fu64);
@@ -92,11 +117,11 @@ impl Shape {
             low = (low ^ *view as u64).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
             high = (high ^ (*view >> 64) as u64).wrapping_mul(0xC4CE_B9FE_1A85_EC53).rotate_left(31);
         }
-        Some(Self {
+        Self {
             hash: low ^ high.rotate_left(7),
             buffers,
             views,
-        })
+        }
     }
 
     pub(crate) fn rows(&self) -> usize {
@@ -127,51 +152,145 @@ pub(crate) fn shapes_of(batches: &[EvaluatedBatch]) -> Option<Vec<Shape>> {
         .collect()
 }
 
-struct Known {
+/// What is kept of one batch.
+struct Batch {
     shape: Shape,
     /// What rert_cache_buffers.rs keeps the data buffers alive by.
     allocations: Vec<usize>,
-    statistics: GeoStatistics,
-    used: u64,
+    used: AtomicU64,
+    facts: Facts,
 }
 
-static STATISTICS: LazyLock<Mutex<HashMap<u64, Vec<Known>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Clone, Default)]
+struct Facts {
+    /// ST_GeomFromWKB has validated the array (or left it to the GPU join, gpu.rert_skip_point_wkb_check).
+    validated: bool,
+    /// The bytes of the geometries (BinaryViewArray::total_buffer_bytes_used).
+    bytes_used: Option<usize>,
+    /// The statistics the join collects of a build-side batch, and EvaluatedGeometryArray::in_mem_size.
+    statistics: Option<(GeoStatistics, usize)>,
+}
+
+struct Kept {
+    shape: Shape,
+    facts: Facts,
+}
+
+#[derive(Default)]
+struct Table {
+    by_hash: HashMap<u64, Vec<Batch>>,
+    /// (address of the views, rows) -> hash.  The kept shape holds the views, so the address stays theirs.
+    by_views: HashMap<(usize, usize), u64>,
+}
+
+static TABLE: LazyLock<RwLock<Table>> = LazyLock::new(|| RwLock::new(Table::default()));
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
-fn kept_shape(batch: &EvaluatedBatch) -> Option<Shape> {
-    if !*ON || batch.num_rows() < FEWEST_ROWS_KEPT {
+/// The kept batch with these very views (the same buffer), found without reading them.
+fn kept_by_views(array: &BinaryViewArray) -> Option<Kept> {
+    if !*ON || array.len() < FEWEST_ROWS_KEPT {
         return None;
     }
-    Shape::of(batch.geom_array.geometry_array())
+    let views = array.views();
+    let table = TABLE.read();
+    let hash = table.by_views.get(&(views.as_ptr() as usize, views.len()))?;
+    let batch = table.by_hash.get(hash)?.iter().find(|batch| {
+        batch.shape.views.as_ptr() == views.as_ptr()
+            && batch.shape.views.len() == views.len()
+            && batch.shape.buffers.iter().copied().eq(array.data_buffers().iter().map(|b| b.as_ptr() as usize))
+    })?;
+    batch.used.store(CLOCK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+    Some(Kept {
+        shape: batch.shape.clone(),
+        facts: batch.facts.clone(),
+    })
 }
 
-/// The statistics an earlier join collected of this batch.
-pub(crate) fn known_statistics(batch: &EvaluatedBatch) -> Option<GeoStatistics> {
-    let shape = kept_shape(batch)?;
+/// The kept batch with the same geometries, by the address of the views or else by their content.
+fn kept(array: &BinaryViewArray) -> Option<Kept> {
+    if !*ON || array.len() < FEWEST_ROWS_KEPT || array.null_count() > 0 {
+        return None;
+    }
+    if let Some(found) = kept_by_views(array) {
+        return Some(found);
+    }
+    let shape = Shape::read(array);
     // the views are compared with nothing locked
-    let candidates: Vec<(Shape, GeoStatistics)> = {
-        let mut kept = STATISTICS.lock();
-        let tick = CLOCK.fetch_add(1, Ordering::Relaxed);
-        kept.get_mut(&shape.hash())
-            .map(|list| {
-                list.iter_mut()
-                    .map(|known| {
-                        known.used = tick;
-                        (known.shape.clone(), known.statistics.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    let candidates: Vec<Kept> = TABLE
+        .read()
+        .by_hash
+        .get(&shape.hash())
+        .map(|list| {
+            list.iter()
+                .map(|batch| Kept {
+                    shape: batch.shape.clone(),
+                    facts: batch.facts.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    candidates.into_iter().find(|kept| kept.shape.same(&shape))
+}
+
+/// Keeps the batch (if it is not kept yet) and writes down what `learn` knows of it.
+fn keep(array: &BinaryViewArray, learn: impl FnOnce(&mut Facts)) {
+    if !*ON || array.len() < FEWEST_ROWS_KEPT || array.null_count() > 0 {
+        return;
+    }
+    let shape = match kept_by_views(array) {
+        Some(kept) => kept.shape,
+        None => Shape::read(array),
     };
-    let found = candidates
-        .into_iter()
-        .find(|(known, _)| known.same(&shape))
-        .map(|(_, statistics)| statistics);
-    if *LOG {
+    let allocations: Vec<usize> = array.data_buffers().iter().map(crate::rert_cache_buffers::keep).collect();
+    let mut table = TABLE.write();
+    let (batches, view_bytes) = table
+        .by_hash
+        .values()
+        .flatten()
+        .fold((0, 0), |(batches, bytes), batch| (batches + 1, bytes + batch.shape.rows() * 16));
+    if batches >= MOST_BATCHES_KEPT || view_bytes + shape.rows() * 16 > MOST_VIEW_BYTES_KEPT {
+        let mut ticks: Vec<u64> =
+            table.by_hash.values().flatten().map(|batch| batch.used.load(Ordering::Relaxed)).collect();
+        ticks.sort_unstable();
+        let newer = ticks[ticks.len() / 2];
+        table.by_hash.retain(|_, list| {
+            list.retain(|batch| batch.used.load(Ordering::Relaxed) >= newer);
+            !list.is_empty()
+        });
+        let Table { by_hash, by_views } = &mut *table;
+        by_views.retain(|_, hash| by_hash.contains_key(hash));
+    }
+    let Table { by_hash, by_views } = &mut *table;
+    let list = by_hash.entry(shape.hash()).or_default();
+    let at = match list.iter().position(|batch| batch.shape.same(&shape)) {
+        Some(at) => at,
+        None => {
+            by_views.insert((shape.views.as_ptr() as usize, shape.views.len()), shape.hash());
+            list.push(Batch {
+                shape,
+                allocations,
+                used: AtomicU64::new(CLOCK.fetch_add(1, Ordering::Relaxed)),
+                facts: Facts::default(),
+            });
+            list.len() - 1
+        }
+    };
+    learn(&mut list[at].facts);
+}
+
+fn views_of(array: &ArrayRef) -> Option<&BinaryViewArray> {
+    array.as_any().downcast_ref::<BinaryViewArray>()
+}
+
+/// The statistics an earlier join collected of this batch, and the size in memory of its geometry array.
+pub(crate) fn known_statistics(batch: &EvaluatedBatch) -> Option<(GeoStatistics, usize)> {
+    let array = views_of(batch.geom_array.geometry_array())?;
+    let found = kept(array).and_then(|kept| kept.facts.statistics);
+    if *LOG && *ON && array.len() >= FEWEST_ROWS_KEPT {
         eprintln!(
             "rert_cache_batches statistics {} {}",
             if found.is_some() { "hit" } else { "miss" },
-            shape.rows()
+            array.len()
         );
     }
     found
@@ -179,38 +298,72 @@ pub(crate) fn known_statistics(batch: &EvaluatedBatch) -> Option<GeoStatistics> 
 
 /// Keeps the statistics that were just collected of this batch.
 pub(crate) fn learn_statistics(batch: &EvaluatedBatch, statistics: &GeoStatistics) {
-    let Some(shape) = kept_shape(batch) else {
+    let Some(array) = views_of(batch.geom_array.geometry_array()) else {
         return;
     };
-    let Some(array) = batch.geom_array.geometry_array().as_any().downcast_ref::<BinaryViewArray>() else {
+    let Ok(size) = batch.geom_array.in_mem_size() else {
         return;
     };
-    let allocations: Vec<usize> = array.data_buffers().iter().map(crate::rert_cache_buffers::keep).collect();
-    let mut kept = STATISTICS.lock();
-    if kept.values().map(Vec::len).sum::<usize>() >= MOST_BATCHES_KEPT {
-        let mut ticks: Vec<u64> = kept.values().flatten().map(|known| known.used).collect();
-        ticks.sort_unstable();
-        let newer = ticks[ticks.len() / 2];
-        kept.retain(|_, list| {
-            list.retain(|known| known.used >= newer);
-            !list.is_empty()
-        });
-    }
-    let list = kept.entry(shape.hash()).or_default();
-    if !list.iter().any(|known| known.shape.same(&shape)) {
-        list.push(Known {
-            shape,
-            allocations,
-            statistics: statistics.clone(),
-            used: CLOCK.fetch_add(1, Ordering::Relaxed),
-        });
+    keep(array, |facts| facts.statistics = Some((statistics.clone(), size)));
+}
+
+/// The size in memory of a batch (EvaluatedBatch::in_mem_size), without a pass over the views of a geometry
+/// array whose size is kept.
+pub(crate) fn in_mem_size(batch: &EvaluatedBatch) -> Result<usize> {
+    let known = views_of(batch.geom_array.geometry_array())
+        .and_then(kept_by_views)
+        .and_then(|kept| kept.facts.statistics);
+    match known {
+        Some((_, geometry_array_size)) => batch.rert_in_mem_size(geometry_array_size),
+        None => batch.in_mem_size(),
     }
 }
 
-/// rert_cache_buffers.rs: the statistics of the batches with geometries in the allocations `gone` are dropped.
+/// BinaryViewArray::total_buffer_bytes_used, kept for a batch that is kept.
+pub(crate) fn bytes_used(array: &BinaryViewArray) -> usize {
+    if let Some(bytes) = kept_by_views(array).and_then(|kept| kept.facts.bytes_used) {
+        return bytes;
+    }
+    let bytes = array.total_buffer_bytes_used();
+    // only a batch that is kept already: this is asked of every build side
+    if kept_by_views(array).is_some() {
+        keep(array, |facts| facts.bytes_used = Some(bytes));
+    }
+    bytes
+}
+
+/// What ST_GeomFromWKB asks (sedona-functions st_geomfromwkb.rs): has it validated this very array before?
+#[derive(Debug)]
+pub(crate) struct ValidatedArrays;
+
+impl sedona_functions::RertGeomFromWkbCache for ValidatedArrays {
+    fn validated(&self, input: &ArrayRef) -> bool {
+        views_of(input)
+            .and_then(kept_by_views)
+            .is_some_and(|kept| kept.facts.validated)
+    }
+
+    fn keep(&self, input: &ArrayRef) {
+        // only a batch that a join has kept as a batch of its build side: ST_GeomFromWKB also sees the arrays
+        // that queries compute, every one new, and keeping those would hold their views for nothing
+        if let Some(array) = views_of(input).filter(|array| kept_by_views(array).is_some()) {
+            keep(array, |facts| facts.validated = true);
+        }
+    }
+}
+
+/// rert_cache_buffers.rs: the batches with geometries in the allocations `gone` are dropped.
 pub(crate) fn forget(gone: &HashSet<usize>) {
-    STATISTICS.lock().retain(|_, list| {
-        list.retain(|known| !known.allocations.iter().any(|allocation| gone.contains(allocation)));
+    let mut table = TABLE.write();
+    let Table { by_hash, by_views } = &mut *table;
+    by_hash.retain(|_, list| {
+        list.retain(|batch| {
+            let stays = !batch.allocations.iter().any(|allocation| gone.contains(allocation));
+            if !stays {
+                by_views.remove(&(batch.shape.views.as_ptr() as usize, batch.shape.views.len()));
+            }
+            stays
+        });
         !list.is_empty()
     });
 }

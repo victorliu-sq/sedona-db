@@ -88,7 +88,7 @@ impl RertJoinRequest {
             rows += array.len();
             match array.as_any().downcast_ref::<BinaryViewArray>() {
                 Some(views) => {
-                    bytes += views.total_buffer_bytes_used();
+                    bytes += crate::rert_cache_batches::bytes_used(views);
                     for buffer in views.data_buffers() {
                         buffers.push(buffer.as_ptr() as usize);
                     }

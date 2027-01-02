@@ -71,10 +71,14 @@ pub trait SpatialJoinProvider: std::fmt::Debug + Send + Sync {
         true
     }
 
-    /// ReRT-Mux: the statistics of a build-side batch that the provider has from an earlier join. The
-    /// collector (build_side_collector.rs) then does not walk the batch's geometries, and takes no
-    /// sample of their boxes from it.
-    fn rert_known_build_statistics(&self, _batch: &EvaluatedBatch) -> Option<GeoStatistics> {
+    /// ReRT-Mux: the statistics of a build-side batch that the provider has from an earlier join, and
+    /// the size in memory of its geometry array (`EvaluatedGeometryArray::in_mem_size`). The collector
+    /// (build_side_collector.rs) then does not walk the batch's geometries, takes no sample of their
+    /// boxes from it, and does not add up the size of the array.
+    fn rert_known_build_statistics(
+        &self,
+        _batch: &EvaluatedBatch,
+    ) -> Option<(GeoStatistics, usize)> {
         None
     }
 

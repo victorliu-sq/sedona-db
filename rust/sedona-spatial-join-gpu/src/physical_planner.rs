@@ -118,6 +118,12 @@ impl SpatialJoinPhysicalPlanner for GpuSpatialJoinPhysicalPlanner {
         sedona_functions::rert_set_skip_point_wkb_check(
             gpu_options.rert_skip_point_wkb_check && gpu_options.rert_gpu_decode_point_wkb,
         );
+        // ReRT-Mux: RERT_BUILD_SIDE_BY_BATCH, ST_GeomFromWKB validates a stored array once
+        if *crate::rert_cache_batches::ON {
+            sedona_functions::rert_set_geomfromwkb_cache(Box::new(
+                crate::rert_cache_batches::ValidatedArrays,
+            ));
+        }
         let exec =
             exec.with_spatial_join_provider(Arc::new(GpuSpatialJoinProvider::new(gpu_options)));
 
