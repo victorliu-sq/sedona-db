@@ -56,6 +56,18 @@ use crate::options::GpuOptions;
 static ON: LazyLock<bool> =
     LazyLock::new(|| std::env::var("RERT_BUILD_SHAREABLE_SIDE").is_ok_and(|v| v == "1"));
 
+/// What the index and the refiner of a join with `probe_threads` probe threads are created for.  They divide
+/// their working memory by that number, and an index is only reused by a join with the same number
+/// (rert_cache_index_gpu.rs), so the 1,000 points of Q4 (one probe thread) would build a second index of the
+/// zones beside the one of Q10 and Q11 (one probe thread per partition).  With the switch every join asks for
+/// the number of CPUs, or for its own number if that is larger, and one index serves them all.
+pub(crate) fn concurrency(probe_threads: usize) -> usize {
+    if !*ON {
+        return probe_threads;
+    }
+    probe_threads.max(std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
 /// A stored table with more rows is not preferred: its index may not fit on the device beside the others.
 const MOST_ROWS: usize = 20_000_000;
 

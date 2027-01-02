@@ -449,7 +449,7 @@ impl Drop for RertJoinTicket {
         state
             .placement
             .finished(&self.build_key, self.context, self.promised);
-        state.estimate.learn(&self.build_key, built, peak);
+        state.estimate.learn(&self.build_key, built, peak, left);
         drop(state);
         self.scheduler.changed.notify_all();
         self.scheduler.sweep_caches();

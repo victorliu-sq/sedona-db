@@ -173,10 +173,13 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         sedona_libgpuspatial::rert_set_cuda_context(rert_cuda_context);
         // ReRT-Mux: with gpu.rert_cache_index_reuse_index, what an earlier query built for these geometries
         let rert_reuse_index = self.gpu_options.rert_cache_index_reuse_index;
+        // ReRT-Mux: RERT_BUILD_SHAREABLE_SIDE, one index for joins of any number of probe threads
+        let rert_concurrency =
+            crate::rert_build_shareable_side::concurrency(self.probe_threads_count);
         let rert_settings = format!(
             "{:?} {} {} {} {} {} {}",
             self.indexed_batches[0].geom_array.sedona_type(),
-            self.probe_threads_count,
+            rert_concurrency,
             self.gpu_options.device_id,
             self.gpu_options.compress_bvh,
             self.gpu_options.pipeline_batches,
@@ -244,7 +247,7 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         let gpu_options = GpuSpatialOptions {
             cuda_use_memory_pool: self.gpu_options.use_memory_pool,
             cuda_memory_pool_init_percent: self.gpu_options.memory_pool_init_percentage as i32,
-            concurrency: self.probe_threads_count as u32,
+            concurrency: rert_concurrency as u32, // ReRT-Mux
             device_id: self.gpu_options.device_id as i32,
             compress_bvh: self.gpu_options.compress_bvh,
             pipeline_batches: self.gpu_options.pipeline_batches as u32,

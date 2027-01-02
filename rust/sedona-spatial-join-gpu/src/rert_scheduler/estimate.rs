@@ -30,6 +30,14 @@
 //! Measured with 8 streams of SpatialBench Q10 and Q11: a join of zone was estimated at 1,553 MB and held 49 MB at
 //! its peak, the estimates of the running joins filled the budget, and a join waited 233 ms for memory before
 //! running 477 ms, with 9.5 of 23 GB of the device in use.
+//!
+//! For the same reason a join that found its index is learnt without what it left behind in the caches (the
+//! refinement tree is built by the first join that refines, which need not be the one that built the index): its
+//! peak minus what it still held when it ended, the memory it needed and gave back.  Measured with 8 streams of
+//! the six queries: the second join of zone in the process found the index and filled 1.2 GB of cache, the next
+//! eight joins of zone were each estimated at 1,553 MB, the budget was full when the 8 streams started, and the
+//! reclaim dropped the index of the 6,000,000 pickup points, which took 2.7 s to build again.  A join that fills
+//! a cache while it runs is over its estimate by that much, once; the budget leaves a tenth of the device free.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -70,7 +78,9 @@ impl Estimate {
         self.peaks.remove(&(*key, false));
     }
 
-    pub(super) fn learn(&mut self, key: &RertBuildKey, built: bool, peak: u64) {
+    /// `left`: the device memory the join still held when it ended (it is the caches' from then on).
+    pub(super) fn learn(&mut self, key: &RertBuildKey, built: bool, peak: u64, left: u64) {
+        let peak = if built { peak } else { peak.saturating_sub(left) };
         let peaks = self.peaks.entry((*key, built)).or_default();
         if self.window == 0 {
             let highest = peaks.front().copied().unwrap_or(0).max(peak);
