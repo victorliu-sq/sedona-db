@@ -66,6 +66,7 @@ pub(crate) fn drop_gone() -> Vec<(RertBuildKey, usize)> {
             return Vec::new();
         }
         crate::rert_cache_index::forget(&gone);
+        crate::rert_cache_batches::forget(&gone);
         let dropped = crate::rert_cache_index_gpu::forget(&gone);
         kept.retain(|allocation, _| !gone.contains(allocation));
         dropped

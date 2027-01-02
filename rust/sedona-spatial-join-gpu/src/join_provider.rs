@@ -30,6 +30,7 @@ use sedona_functions::executor::IterGeo;
 use sedona_geometry::interval::Interval;
 use sedona_geometry::interval::IntervalTrait;
 use sedona_schema::datatypes::SedonaType;
+use sedona_spatial_join::evaluated_batch::EvaluatedBatch; // ReRT-Mux
 use sedona_spatial_join::index::spatial_index_builder::{
     SpatialIndexBuilder, SpatialJoinBuildMetrics,
 };
@@ -101,6 +102,20 @@ impl SpatialJoinProvider for GpuSpatialJoinProvider {
     // ReRT-Mux: with gpu.rert_cache_index_skip_copy, the build side stays in the buffers it arrives in
     fn compact_build_batches(&self) -> bool {
         !self.gpu_options.rert_cache_index_skip_copy
+    }
+
+    // ReRT-Mux: RERT_BUILD_SIDE_BY_BATCH, the statistics of a build-side batch are collected once
+    // (rert_cache_batches.rs)
+    fn rert_known_build_statistics(&self, batch: &EvaluatedBatch) -> Option<GeoStatistics> {
+        crate::rert_cache_batches::known_statistics(batch)
+    }
+
+    fn rert_learns_build_statistics(&self) -> bool {
+        *crate::rert_cache_batches::ON
+    }
+
+    fn rert_learn_build_statistics(&self, batch: &EvaluatedBatch, statistics: &GeoStatistics) {
+        crate::rert_cache_batches::learn_statistics(batch, statistics)
     }
 }
 

@@ -163,6 +163,10 @@ impl BuildSideBatchesCollector {
         let mut total_size_bytes = 0;
 
         let mut analyzer = AnalyzeAccumulator::<WkbGeometryBounder>::new(WKB_GEOMETRY);
+        // ReRT-Mux: the statistics of the batches that were not walked here, or walked one by one for the
+        // provider to keep (SpatialJoinProvider::rert_known_build_statistics)
+        let mut rert_statistics = GeoStatistics::empty();
+        let rert_learns = self.join_provider.rert_learns_build_statistics();
 
         // Reserve memory for holding bbox samples. This should be a small reservation.
         // We simply return error if the reservation cannot be fulfilled, since there's
@@ -175,18 +179,39 @@ impl BuildSideBatchesCollector {
             let _timer = metrics.time_taken.timer();
 
             let geom_array = &build_side_batch.geom_array;
-            for (wkb_opt, rect) in zip(geom_array.wkbs(), geom_array.rects()) {
-                if let Some(wkb) = wkb_opt {
-                    // We're using a geometry analyzer to get approximate statistics and
-                    // the geometry analyzer can't handle wraparound intervals.
-                    analyzer.update_statistics_with_bbox(
-                        wkb,
-                        &rect.bounding_box_no_wraparound(&(-180.0, 180.0).into()),
-                    )?;
-                    if !rect.is_empty() {
-                        bbox_sampler.add_bbox(&rect.bounding_box());
+            // ReRT-Mux: a batch the provider has the statistics of is not walked again
+            let rert_known = self
+                .join_provider
+                .rert_known_build_statistics(&build_side_batch);
+            // ReRT-Mux: the statistics of this batch alone, for the provider to keep
+            let mut rert_batch_analyzer = (rert_learns && rert_known.is_none())
+                .then(|| AnalyzeAccumulator::<WkbGeometryBounder>::new(WKB_GEOMETRY));
+            if let Some(known) = &rert_known {
+                rert_statistics.merge(known);
+            } else {
+                for (wkb_opt, rect) in zip(geom_array.wkbs(), geom_array.rects()) {
+                    if let Some(wkb) = wkb_opt {
+                        // We're using a geometry analyzer to get approximate statistics and
+                        // the geometry analyzer can't handle wraparound intervals.
+                        rert_batch_analyzer // ReRT-Mux
+                            .as_mut()
+                            .unwrap_or(&mut analyzer)
+                            .update_statistics_with_bbox(
+                                wkb,
+                                &rect.bounding_box_no_wraparound(&(-180.0, 180.0).into()),
+                            )?;
+                        if !rect.is_empty() {
+                            bbox_sampler.add_bbox(&rect.bounding_box());
+                        }
                     }
                 }
+            }
+            // ReRT-Mux
+            if let Some(batch_analyzer) = rert_batch_analyzer {
+                let batch_statistics = batch_analyzer.finish();
+                self.join_provider
+                    .rert_learn_build_statistics(&build_side_batch, &batch_statistics);
+                rert_statistics.merge(&batch_statistics);
             }
 
             let num_rows = build_side_batch.num_rows();
@@ -223,7 +248,8 @@ impl BuildSideBatchesCollector {
             }
         }
 
-        let geo_statistics = analyzer.finish();
+        let mut geo_statistics = analyzer.finish();
+        geo_statistics.merge(&rert_statistics); // ReRT-Mux
         let extra_mem = self.join_provider.estimate_extra_memory_usage(
             &geo_statistics,
             &self.spatial_predicate,

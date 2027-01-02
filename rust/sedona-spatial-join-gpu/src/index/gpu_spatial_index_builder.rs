@@ -172,29 +172,43 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
         };
         sedona_libgpuspatial::rert_set_cuda_context(rert_cuda_context);
         // ReRT-Mux: with gpu.rert_cache_index_reuse_index, what an earlier query built for these geometries
-        let rert_build_side = if self.gpu_options.rert_cache_index_reuse_index {
+        let rert_reuse_index = self.gpu_options.rert_cache_index_reuse_index;
+        let rert_settings = format!(
+            "{:?} {} {} {} {} {} {}",
+            self.indexed_batches[0].geom_array.sedona_type(),
+            self.probe_threads_count,
+            self.gpu_options.device_id,
+            self.gpu_options.compress_bvh,
+            self.gpu_options.pipeline_batches,
+            self.gpu_options.rert_cache_index_reuse_refine_bvh,
+            // RERT_SHARED_DEVICE_DATA: one copy for every context
+            if crate::rert_scheduler::shared_device_data() && rert_ticket.is_some() {
+                0
+            } else {
+                rert_cuda_context
+            }
+        );
+        // ReRT-Mux: RERT_BUILD_SIDE_BY_BATCH, first by its batches (rert_cache_batches.rs)
+        let rert_shapes = if rert_reuse_index {
+            crate::rert_cache_batches::shapes_of(&self.indexed_batches)
+        } else {
+            None
+        };
+        let mut rert_found = rert_shapes.as_ref().and_then(|shapes| {
+            crate::rert_cache_index_gpu::find_by_batch(shapes, &rert_settings)
+        });
+        let rert_build_side = if rert_reuse_index && rert_found.is_none() {
             crate::rert_cache_index_gpu::BuildSide::of(
                 &self.indexed_batches,
-                format!(
-                    "{:?} {} {} {} {} {} {}",
-                    self.indexed_batches[0].geom_array.sedona_type(),
-                    self.probe_threads_count,
-                    self.gpu_options.device_id,
-                    self.gpu_options.compress_bvh,
-                    self.gpu_options.pipeline_batches,
-                    self.gpu_options.rert_cache_index_reuse_refine_bvh,
-                    // RERT_SHARED_DEVICE_DATA: one copy for every context
-                    if crate::rert_scheduler::shared_device_data() && rert_ticket.is_some() {
-                        0
-                    } else {
-                        rert_cuda_context
-                    }
-                ),
+                rert_settings,
+                rert_shapes,
             )
         } else {
             None
         };
-        let mut rert_found = rert_build_side.as_ref().and_then(|side| side.lookup());
+        if rert_found.is_none() {
+            rert_found = rert_build_side.as_ref().and_then(|side| side.lookup());
+        }
         // ReRT-Mux: RERT_SCHEDULER, a join that was told its index is in the cache and does not find it goes back
         // to the scheduler before it builds (RertJoinTicket::missed); true: another join has built it, look again
         while rert_found.is_none() {

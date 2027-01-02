@@ -25,6 +25,7 @@ use sedona_expr::statistics::GeoStatistics;
 
 use crate::{
     SpatialPredicate,
+    evaluated_batch::EvaluatedBatch, // ReRT-Mux
     index::{
         DefaultSpatialIndexBuilder,
         spatial_index_builder::{SpatialIndexBuilder, SpatialJoinBuildMetrics},
@@ -69,6 +70,22 @@ pub trait SpatialJoinProvider: std::fmt::Debug + Send + Sync {
     fn compact_build_batches(&self) -> bool {
         true
     }
+
+    /// ReRT-Mux: the statistics of a build-side batch that the provider has from an earlier join. The
+    /// collector (build_side_collector.rs) then does not walk the batch's geometries, and takes no
+    /// sample of their boxes from it.
+    fn rert_known_build_statistics(&self, _batch: &EvaluatedBatch) -> Option<GeoStatistics> {
+        None
+    }
+
+    /// ReRT-Mux: true if the collector is to collect the statistics of every build-side batch on its
+    /// own and hand them to [`SpatialJoinProvider::rert_learn_build_statistics`].
+    fn rert_learns_build_statistics(&self) -> bool {
+        false
+    }
+
+    /// ReRT-Mux: the statistics the collector has just collected of one build-side batch.
+    fn rert_learn_build_statistics(&self, _batch: &EvaluatedBatch, _statistics: &GeoStatistics) {}
 }
 
 /// Default implementation of the [SpatialJoinProvider]

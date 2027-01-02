@@ -33,6 +33,9 @@
 //!   memory the device is sent from (libgpuspatial index/rert_point_staging.hpp), and nothing is listed or
 //!   copied here.
 //!
+//! With RERT_BUILD_SIDE_BY_BATCH=1 (rert_cache_batches.rs) the factory leaves every array undecoded, points or
+//! not; [`probe`] still takes only the arrays of points.
+//!
 //! Whatever else asks for the boxes or the readers of an undecoded array (the build side, a spill, a
 //! partitioned probe) gets them from the original factory on first use, and so does this file when the
 //! device refuses the bytes.  The refinement is unchanged: it parses the points of the candidate pairs
@@ -107,7 +110,12 @@ impl EvaluatedGeometryArrayFactory for RertUndecodedPointsFactory {
                 if looks_like_points { "left undecoded" } else { "decoded on the CPU" }
             );
         }
-        if !looks_like_points {
+        // RERT_BUILD_SIDE_BY_BATCH (rert_cache_batches.rs): no array is decoded before something asks for its
+        // boxes or its WKB readers, so a build side whose index and statistics are found is not decoded at all
+        let left_for_later = *crate::rert_cache_batches::ON
+            && distance_columnar_value.is_none()
+            && geometry_array.as_any().is::<BinaryViewArray>();
+        if !looks_like_points && !left_for_later {
             return self.decoder.try_new_evaluated_array(
                 geometry_array,
                 sedona_type,
@@ -168,6 +176,10 @@ pub(crate) fn probe(
         return Ok(None);
     };
     if views.null_count() != 0 {
+        return Ok(None);
+    }
+    // an undecoded array that does not start with a point (RERT_BUILD_SIDE_BY_BATCH leaves every array undecoded)
+    if !matches!(views.views()[range.clone()].first(), Some(view) if *view as u32 == POINT_WKB_BYTES) {
         return Ok(None);
     }
     if *ONE_PASS {

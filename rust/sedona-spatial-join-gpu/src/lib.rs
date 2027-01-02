@@ -17,6 +17,7 @@
 
 mod index;
 mod join_provider;
+mod rert_cache_batches; // ReRT-Mux
 mod rert_cache_buffers; // ReRT-Mux
 mod rert_cache_index;
 mod rert_gpu_decode_point_wkb; // ReRT-Mux
