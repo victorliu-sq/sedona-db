@@ -17,13 +17,16 @@
 use std::{fmt::Formatter, sync::Arc};
 
 use arrow_schema::SchemaRef;
-use datafusion_common::{JoinSide, Result, project_schema, tree_node::TreeNodeRecursion};
+use datafusion_common::{
+    JoinSide, Result, Statistics, project_schema, stats::Precision, tree_node::TreeNodeRecursion,
+};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::JoinType;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::equivalence::{ProjectionMapping, join_equivalence_properties};
 use datafusion_physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    PlanProperties, StatisticsArgs,
     common::can_project,
     joins::utils::{ColumnIndex, JoinFilter, build_join_schema, check_join_is_valid},
     joins::utils::{reorder_output_after_swap, swap_join_projection},
@@ -404,6 +407,41 @@ impl ExecutionPlan for SpatialJoinExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.left, &self.right]
+    }
+
+    /// The statistics of both inputs are needed to estimate the output (see `statistics_from_inputs`).
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        match partition {
+            None => vec![ChildStats::At(None), ChildStats::At(None)],
+            Some(_) => vec![ChildStats::Skip, ChildStats::Skip],
+        }
+    }
+
+    /// An estimate of the number of output rows of an inner join that is not a KNN join: the row count of
+    /// the larger input. A spatial join typically pairs a large input with a much smaller one (points with
+    /// the polygons they lie in), and matches most rows of the large one about once.
+    ///
+    /// Without an estimate the output row count is unknown, so the join order heuristic
+    /// (`should_swap_join_order`: the input with fewer rows is the build side) never applies to a join
+    /// whose input is another spatial join: that input stays on the build side however large it is.
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let mut stats = Statistics::new_unknown(&self.schema());
+        let estimable = args.partition().is_none()
+            && self.join_type == JoinType::Inner
+            && !matches!(self.on, SpatialPredicate::KNearestNeighbors(_));
+        if estimable {
+            if let (Some(left), Some(right)) = (
+                input_stats[0].num_rows.get_value(),
+                input_stats[1].num_rows.get_value(),
+            ) {
+                stats.num_rows = Precision::Inexact(*left.max(right));
+            }
+        }
+        Ok(Arc::new(stats))
     }
 
     /// Tries to push `projection` down through `SpatialJoinExec`. If possible, performs the
