@@ -17,29 +17,45 @@
 
 //! ReRT-Mux, the scheduler's estimate of the device memory a join needs at its peak.
 //!
-//! A join of a build side that has run before: 1.2 times the highest peak measured for that build side
-//! (libgpuspatial counts the device memory per join), separately for the joins that built their index and for
-//! those that found it in the cache.  The first time: 2.5 times the bytes of the build side's geometries plus
-//! 32 MB if the join builds its index, 0.5 times plus 32 MB if it finds it.
+//! A join of a build side that has run before: 1.2 times the highest peak measured among the last
+//! RERT_SCHEDULER_ESTIMATE_WINDOW joins of that build side (8 unless set; libgpuspatial counts the device memory
+//! per join), separately for the joins that built their index and for those that found it in the cache.  The first
+//! time: 2.5 times the bytes of the build side's geometries plus 32 MB if the join builds its index, 0.5 times plus
+//! 32 MB if it finds it.
+//!
+//! Why the last few joins and not the highest peak ever (RERT_SCHEDULER_ESTIMATE_WINDOW=0, what this file did
+//! first): the first joins of a build side fill the caches (the refinement tree, the probe geometries), and what
+//! they put there is part of their peak.  That memory stays and is counted by the budget from then on as what the
+//! caches keep (budget.rs), so a highest-ever peak counted it a second time for every running join, for good.
+//! Measured with 8 streams of SpatialBench Q10 and Q11: a join of zone was estimated at 1,553 MB and held 49 MB at
+//! its peak, the estimates of the running joins filled the budget, and a join waited 233 ms for memory before
+//! running 477 ms, with 9.5 of 23 GB of the device in use.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use super::{RertBuildKey, RertJoinRequest};
 
 pub(super) struct Estimate {
-    /// (build side, built its index) -> the highest peak measured, bytes
-    peak: HashMap<(RertBuildKey, bool), u64>,
+    /// (build side, built its index) -> the peaks of its last `window` joins, bytes, oldest first (with a window
+    /// of 0: one entry, the highest peak ever)
+    peaks: HashMap<(RertBuildKey, bool), VecDeque<u64>>,
+    window: usize,
 }
 
 impl Estimate {
     pub(super) fn new() -> Self {
         Self {
-            peak: HashMap::new(),
+            peaks: HashMap::new(),
+            window: super::env_number("RERT_SCHEDULER_ESTIMATE_WINDOW", 8) as usize,
         }
     }
 
     pub(super) fn of(&self, request: &RertJoinRequest, builds: bool) -> u64 {
-        match self.peak.get(&(request.build_key, builds)) {
+        let known = self
+            .peaks
+            .get(&(request.build_key, builds))
+            .and_then(|peaks| peaks.iter().max());
+        match known {
             Some(peak) => peak / 5 * 6,
             None => {
                 let bytes = request.build_bytes as u64;
@@ -50,12 +66,21 @@ impl Estimate {
 
     /// The build side is gone for good (its data was freed): nothing will ask for it again.
     pub(super) fn forget(&mut self, key: &RertBuildKey) {
-        self.peak.remove(&(*key, true));
-        self.peak.remove(&(*key, false));
+        self.peaks.remove(&(*key, true));
+        self.peaks.remove(&(*key, false));
     }
 
     pub(super) fn learn(&mut self, key: &RertBuildKey, built: bool, peak: u64) {
-        let known = self.peak.entry((*key, built)).or_insert(0);
-        *known = (*known).max(peak);
+        let peaks = self.peaks.entry((*key, built)).or_default();
+        if self.window == 0 {
+            let highest = peaks.front().copied().unwrap_or(0).max(peak);
+            peaks.clear();
+            peaks.push_back(highest);
+            return;
+        }
+        peaks.push_back(peak);
+        while peaks.len() > self.window {
+            peaks.pop_front();
+        }
     }
 }
