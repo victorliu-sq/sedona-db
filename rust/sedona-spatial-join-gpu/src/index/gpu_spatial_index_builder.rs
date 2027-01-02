@@ -359,7 +359,10 @@ impl SpatialIndexBuilder for GPUSpatialIndexBuilder {
                 .indexed_batches
                 .drain(0..self.indexed_batches.len())
                 .collect(),
-            data_id_to_batch_pos,
+            // ReRT-Mux
+            data_id_to_batch_pos: crate::rert_build_positions::RertBuildPositions::Table(
+                data_id_to_batch_pos,
+            ),
             visited_build_side,
             probe_threads_counter: AtomicUsize::new(self.probe_threads_count),
         }))

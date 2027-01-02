@@ -110,6 +110,10 @@ impl SpatialJoinProvider for GpuSpatialJoinProvider {
         crate::rert_cache_batches::known_statistics(batch)
     }
 
+    fn rert_known_array_size(&self, array: &ArrayRef) -> Option<usize> {
+        crate::rert_cache_batches::array_size(array)
+    }
+
     fn rert_learns_build_statistics(&self) -> bool {
         *crate::rert_cache_batches::ON
     }

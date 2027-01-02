@@ -61,7 +61,7 @@ use arrow_array::{Array, ArrayRef, BinaryViewArray};
 use datafusion_common::Result;
 use parking_lot::RwLock;
 use sedona_expr::statistics::GeoStatistics;
-use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
+use sedona_spatial_join::evaluated_batch::{rert_array_in_mem_size, EvaluatedBatch};
 
 /// RERT_BUILD_SIDE_BY_BATCH=1 in the environment.
 pub(crate) static ON: LazyLock<bool> =
@@ -169,6 +169,9 @@ struct Facts {
     bytes_used: Option<usize>,
     /// The statistics the join collects of a build-side batch, and EvaluatedGeometryArray::in_mem_size.
     statistics: Option<(GeoStatistics, usize)>,
+    /// The size in memory of the array alone (sedona_spatial_join::evaluated_batch::rert_array_in_mem_size):
+    /// what the column of the table that the geometries were made of counts for in its batch.
+    array_size: Option<usize>,
 }
 
 struct Kept {
@@ -301,10 +304,20 @@ pub(crate) fn learn_statistics(batch: &EvaluatedBatch, statistics: &GeoStatistic
     let Some(array) = views_of(batch.geom_array.geometry_array()) else {
         return;
     };
-    let Ok(size) = batch.geom_array.in_mem_size() else {
+    let geometries = batch.geom_array.geometry_array();
+    let (Ok(size), Ok(array_size)) = (batch.geom_array.in_mem_size(), rert_array_in_mem_size(geometries)) else {
         return;
     };
-    keep(array, |facts| facts.statistics = Some((statistics.clone(), size)));
+    keep(array, |facts| {
+        facts.statistics = Some((statistics.clone(), size));
+        facts.array_size = Some(array_size);
+    });
+}
+
+/// The size in memory of an array that is kept: the geometry array of a batch, or the column of the stored table
+/// it was made of (the same views).
+pub(crate) fn array_size(array: &ArrayRef) -> Option<usize> {
+    views_of(array).and_then(kept_by_views).and_then(|kept| kept.facts.array_size)
 }
 
 /// The size in memory of a batch (EvaluatedBatch::in_mem_size), without a pass over the views of a geometry
@@ -314,7 +327,7 @@ pub(crate) fn in_mem_size(batch: &EvaluatedBatch) -> Result<usize> {
         .and_then(kept_by_views)
         .and_then(|kept| kept.facts.statistics);
     match known {
-        Some((_, geometry_array_size)) => batch.rert_in_mem_size(geometry_array_size),
+        Some((_, geometry_array_size)) => batch.rert_in_mem_size(Some(geometry_array_size), &array_size),
         None => batch.in_mem_size(),
     }
 }

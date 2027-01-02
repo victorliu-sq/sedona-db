@@ -48,7 +48,8 @@ pub struct GPUSpatialIndex {
     /// batches and geometry arrays obtained by evaluating the geometry expression on the build side.
     pub(crate) indexed_batches: Vec<EvaluatedBatch>,
     /// An array for translating data index to geometry batch index and row index
-    pub(crate) data_id_to_batch_pos: Vec<(i32, i32)>,
+    // ReRT-Mux: a table, or one run per batch (rert_build_positions.rs)
+    pub(crate) data_id_to_batch_pos: crate::rert_build_positions::RertBuildPositions,
     /// Shared bitmap builders for visited left indices, one per batch
     pub(crate) visited_build_side: Option<Mutex<Vec<BooleanBufferBuilder>>>,
     /// Counter of running probe-threads, potentially able to update `bitmap`.
@@ -90,7 +91,7 @@ impl GPUSpatialIndex {
                     .map_err(|e| DataFusionError::Execution(e.to_string()))?,
             ),
             indexed_batches: vec![],
-            data_id_to_batch_pos: vec![],
+            data_id_to_batch_pos: Default::default(), // ReRT-Mux
             visited_build_side,
             probe_threads_counter,
         })
@@ -230,7 +231,7 @@ impl SpatialIndex for GPUSpatialIndex {
 
         for (build_idx, probe_idx) in gpu_build_indices.iter().zip(gpu_probe_indices.iter()) {
             let data_id = *build_idx as usize;
-            let (batch_idx, row_idx) = self.data_id_to_batch_pos[data_id];
+            let (batch_idx, row_idx) = self.data_id_to_batch_pos.get(data_id); // ReRT-Mux
             build_batch_positions.push((batch_idx, row_idx));
             probe_indices.push(range.start as u32 + probe_idx);
         }

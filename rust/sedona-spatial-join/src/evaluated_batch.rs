@@ -15,13 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use datafusion_common::Result;
 
 use crate::{
-    operand_evaluator::EvaluatedGeometryArray, utils::arrow_utils::get_record_batch_memory_size,
+    operand_evaluator::EvaluatedGeometryArray,
+    utils::arrow_utils::{get_array_memory_size, get_record_batch_memory_size},
 };
+
+/// ReRT-Mux: the size in memory of an array as [`EvaluatedBatch::in_mem_size`] counts it.
+pub fn rert_array_in_mem_size(array: &ArrayRef) -> Result<usize> {
+    get_array_memory_size(array)
+}
 
 /// EvaluatedBatch contains the original record batch from the input stream and the evaluated
 /// geometry array.
@@ -48,14 +54,29 @@ impl EvaluatedBatch {
         }
     }
 
-    /// ReRT-Mux: [`EvaluatedBatch::in_mem_size`] of a batch whose geometry array is known to take
-    /// `geometry_array_size` bytes (`EvaluatedGeometryArray::in_mem_size`), without the pass over
-    /// the array that adds its values up.
-    pub fn rert_in_mem_size(&self, geometry_array_size: usize) -> Result<usize> {
-        if self.geometry_array_is_batch_column() {
-            return self.in_mem_size();
+    /// ReRT-Mux: [`EvaluatedBatch::in_mem_size`] without a pass over the values of the arrays whose
+    /// size is known: `known` gives the size of a column ([`rert_array_in_mem_size`]), and
+    /// `geometry_array_size` is `EvaluatedGeometryArray::in_mem_size` of the geometry array.
+    pub fn rert_in_mem_size(
+        &self,
+        geometry_array_size: Option<usize>,
+        known: &dyn Fn(&ArrayRef) -> Option<usize>,
+    ) -> Result<usize> {
+        let mut size = 0;
+        for array in self.batch.columns() {
+            size += match known(array) {
+                Some(size) => size,
+                None => get_array_memory_size(array)?,
+            };
         }
-        Ok(get_record_batch_memory_size(&self.batch)? + geometry_array_size)
+        if self.geometry_array_is_batch_column() {
+            return Ok(size + self.geom_array.evaluation_overhead_in_mem_size()?);
+        }
+        Ok(size
+            + match geometry_array_size {
+                Some(size) => size,
+                None => self.geom_array.in_mem_size()?,
+            })
     }
 
     fn geometry_array_is_batch_column(&self) -> bool {

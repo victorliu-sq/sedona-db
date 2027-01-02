@@ -217,9 +217,10 @@ impl BuildSideBatchesCollector {
             let num_rows = build_side_batch.num_rows();
             let in_mem_size = match &rert_known {
                 // ReRT-Mux
-                Some((_, geometry_array_size)) => {
-                    build_side_batch.rert_in_mem_size(*geometry_array_size)?
-                }
+                Some((_, geometry_array_size)) => build_side_batch
+                    .rert_in_mem_size(Some(*geometry_array_size), &|array| {
+                        self.join_provider.rert_known_array_size(array)
+                    })?,
                 None => build_side_batch.in_mem_size()?,
             };
             total_num_rows += num_rows;

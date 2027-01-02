@@ -40,6 +40,7 @@ use parking_lot::Mutex;
 use sedona_libgpuspatial::{GpuSpatialIndex, GpuSpatialRefiner};
 use sedona_spatial_join::evaluated_batch::EvaluatedBatch;
 
+use crate::rert_build_positions::RertBuildPositions;
 use crate::rert_cache_batches::Shape;
 use crate::rert_cache_index::view_parts;
 use crate::rert_scheduler::RertBuildKey;
@@ -101,7 +102,7 @@ pub(crate) struct BuildSide {
 }
 
 /// What a join takes from an entry: the index, the refiner, and the (batch, row) of every data id.
-pub(crate) type Found = (Arc<GpuSpatialIndex>, Arc<GpuSpatialRefiner>, Vec<(i32, i32)>);
+pub(crate) type Found = (Arc<GpuSpatialIndex>, Arc<GpuSpatialRefiner>, RertBuildPositions);
 
 /// RERT_BUILD_SIDE_BY_BATCH: the entry built for the batches with these shapes, found without a look at their
 /// geometries.  None also when one batch is not known to the entry that way.
@@ -126,7 +127,8 @@ pub(crate) fn find_by_batch(shapes: &[Shape], settings: &str) -> Option<Found> {
     };
     // with nothing locked: the views are compared
     for (serial, known) in candidates {
-        let mut data_id_to_batch_pos = vec![(-1, -1); rows];
+        // (first data id, batch): the data ids of a batch are consecutive
+        let mut positions: Vec<(u32, i32)> = Vec::with_capacity(known.len());
         // (first data id, rows) of the batches, to see that they are all of the entry's geometries, each once
         let mut runs: Vec<(usize, usize)> = Vec::with_capacity(known.len());
         let mut known = known.into_iter();
@@ -140,12 +142,10 @@ pub(crate) fn find_by_batch(shapes: &[Shape], settings: &str) -> Option<Found> {
             let Some((_, first)) = first else {
                 return false;
             };
+            positions.push((first, batch as i32));
             let first = first as usize;
             if first + shape.rows() > rows {
                 return false;
-            }
-            for (row, pos) in data_id_to_batch_pos[first..first + shape.rows()].iter_mut().enumerate() {
-                *pos = (batch as i32, row as i32);
             }
             runs.push((first, shape.rows()));
             true
@@ -169,7 +169,11 @@ pub(crate) fn find_by_batch(shapes: &[Shape], settings: &str) -> Option<Found> {
                 eprintln!("rert_cache_index_gpu hit {rows} by batch ({} batches)", shapes.len());
             }
             entry.used = sedona_libgpuspatial::rert_cache_clock();
-            return Some((Arc::clone(&entry.index), Arc::clone(&entry.refiner), data_id_to_batch_pos));
+            return Some((
+                Arc::clone(&entry.index),
+                Arc::clone(&entry.refiner),
+                RertBuildPositions::runs(positions),
+            ));
         }
     }
     if *LOG {
@@ -283,7 +287,7 @@ impl BuildSide {
                 return Some((
                     Arc::clone(&entry.index),
                     Arc::clone(&entry.refiner),
-                    data_id_to_batch_pos,
+                    RertBuildPositions::Table(data_id_to_batch_pos),
                 ));
             }
         }

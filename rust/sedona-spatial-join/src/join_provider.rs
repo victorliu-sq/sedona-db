@@ -82,6 +82,12 @@ pub trait SpatialJoinProvider: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// ReRT-Mux: the size in memory of an array (`evaluated_batch::rert_array_in_mem_size`) that the
+    /// provider has from an earlier join, so that the collector does not add its values up again.
+    fn rert_known_array_size(&self, _array: &arrow_array::ArrayRef) -> Option<usize> {
+        None
+    }
+
     /// ReRT-Mux: true if the collector is to collect the statistics of every build-side batch on its
     /// own and hand them to [`SpatialJoinProvider::rert_learn_build_statistics`].
     fn rert_learns_build_statistics(&self) -> bool {
