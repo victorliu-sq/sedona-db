@@ -84,15 +84,26 @@ impl SpatialJoinPhysicalPlanner for GpuSpatialJoinPhysicalPlanner {
             }
         }
 
+        // ReRT-Mux: RERT_BUILD_SHAREABLE_SIDE, the input whose index every query can share builds
+        // (rert_build_shareable_side.rs)
+        let rert_right_builds = crate::rert_build_shareable_side::right_builds(
+            &gpu_options,
+            args.physical_left,
+            args.physical_right,
+            args.spatial_predicate,
+        );
         let should_swap = !matches!(
             args.spatial_predicate,
             SpatialPredicate::KNearestNeighbors(_)
         ) && args.join_type.supports_swap()
-            && should_swap_join_order(
-                args.join_options,
-                args.physical_left.as_ref(),
-                args.physical_right.as_ref(),
-            )?;
+            && match rert_right_builds {
+                Some(right_builds) => right_builds,
+                None => should_swap_join_order(
+                    args.join_options,
+                    args.physical_left.as_ref(),
+                    args.physical_right.as_ref(),
+                )?,
+            };
 
         let exec = SpatialJoinExec::try_new(
             args.physical_left.clone(),
